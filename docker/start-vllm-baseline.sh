@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # 在 A800 宿主机上启动 vLLM 基线服务（共享机器：只用空闲卡）。
 #
-# 关键事实（2026-12 实测）：
+# 2026-12-05 实测结论（A800 / SM80 / 驱动 550.144.03）：
 #   * vllm/vllm-openai:v0.32.0 不认识 model_type=qwen4_moe，必须用
 #     vllm/vllm-openai:qwen4（官方 recipe 指定的 day-0 镜像）。
+#   * qwen4 镜像的 torch 2.14.0+cu132 要求新驱动；宿主 550 太旧。解法：
+#     从 v0.32.0 镜像取出 CUDA 13.0 前向兼容库 libcuda 580.95.05，
+#     挂进容器并设 LD_LIBRARY_PATH（见 extract-cuda-compat.sh）。
+#   * 不加 --enforce-eager 会在 CUDA graph / VMM 分配阶段
+#     `GPU driver error 2: out of memory`；加 --enforce-eager 后通过。
 #   * A800 是 SM80：recipe 里的 --kv-cache-dtype nvfp4 与
 #     --attention-config.indexer_kv_dtype fp8 需要 SM90+，这里不传。
-#   * 模型是 BF16（72.7GB GPU 权重 + 41GB host ngram 表），TP=4 时
-#     每卡约 18GB 权重，80GB 卡放得下。
 #
 # 用法：start-vllm-baseline.sh [GPU列表] [TP] [端口] [容器名]
 # 例：  start-vllm-baseline.sh 1,2,3,4 4 30001
@@ -19,6 +22,7 @@ PORT=${3:-30001}
 NAME=${4:-vllm-base}
 MODEL=${MODEL:-/models/Qwen4-35B-A3B}
 IMAGE=${IMAGE:-vllm/vllm-openai:qwen4}
+COMPAT=${COMPAT:-/root/cuda-compat-580}
 
 echo "== GPU state before start =="
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
@@ -29,12 +33,15 @@ for g in ${GPUS//,/ }; do
     exit 3
   fi
 done
+[ -f "$COMPAT/libcuda.so.1" ] || { echo "ERROR: missing $COMPAT; run extract-cuda-compat.sh" >&2; exit 4; }
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --gpus all --ipc=host --shm-size=64g \
   --label owner=will \
   -e CUDA_VISIBLE_DEVICES="$GPUS" \
   -e VLLM_USE_RUST_FRONTEND=1 \
+  -e LD_LIBRARY_PATH=/compat580:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib \
+  -v "$COMPAT":/compat580:ro \
   -v /models:/models:ro \
   -p "${PORT}:8000" \
   "$IMAGE" \
@@ -45,6 +52,7 @@ docker run -d --name "$NAME" --gpus all --ipc=host --shm-size=64g \
   --max-model-len 65536 \
   --disable-flashinfer-autotune \
   --language-model-only \
-  --gpu-memory-utilization 0.90 \
+  --enforce-eager \
+  --gpu-memory-utilization 0.85 \
   --served-model-name qwen4
 echo "started $NAME on GPUs $GPUS tp=$TP port=$PORT image=$IMAGE"

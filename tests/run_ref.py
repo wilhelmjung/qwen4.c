@@ -67,6 +67,9 @@ def main() -> int:
         dtype=dtype,
         attn_implementation=args.attn_implementation,
         low_cpu_mem_usage=True,
+        # transformers 5.26 默认要求 kernels 包（0.19.1<=v<0.20）；参考实现不需要，
+        # 关掉后走纯 PyTorch 参考实现，数值更可控。
+        use_kernels=False,
     )
     if args.device_map == "auto":
         load_kwargs["device_map"] = "auto"
@@ -94,10 +97,19 @@ def main() -> int:
 
     ids = torch.tensor([input_ids], dtype=torch.long)
     # 输入 embedding 所在设备（多模态模型里 language_model 的 embed_tokens）
-    try:
-        embed_device = model.get_input_embeddings().weight.device
-    except Exception:  # noqa: BLE001
+    embed_device = None
+    for path in ("model.language_model.embed_tokens", "language_model.embed_tokens", "model.embed_tokens"):
+        obj = model
+        try:
+            for part in path.split("."):
+                obj = getattr(obj, part)
+            embed_device = obj.weight.device
+            break
+        except AttributeError:
+            continue
+    if embed_device is None:
         embed_device = next(model.parameters()).device
+    print(f"[ref] input embedding device: {embed_device}", flush=True)
     ids = ids.to(embed_device)
 
     # ---- 1) 最后位置 logits ----

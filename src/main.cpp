@@ -1,6 +1,10 @@
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -15,12 +19,17 @@ void usage() {
         "Usage:\n"
         "  qwen4 --model DIR --inspect\n"
         "  qwen4 --model DIR --tokens 1,2,3 --max-new-tokens 32\n"
+        "  qwen4 --model DIR --tokens 1,2,3 --max-new-tokens 0 --logits-out /tmp/logits.npy\n"
         "\n"
         "Options:\n"
         "  --model DIR            model directory (config.json + safetensors)\n"
-        "  --inspect              load and validate weights, print summary\n"
+        "  --inspect              load and validate weight index, print summary\n"
+        "  --load                 actually load weights (prints load stats)\n"
         "  --tokens IDS           comma-separated prompt token ids\n"
-        "  --max-new-tokens N     generation length (default 32)\n"
+        "  --max-new-tokens N     generation length (default 32; 0 = forward only)\n"
+        "  --logits-out FILE      write last-position logits (float32); .npy or raw\n"
+        "  --ignore-eos           do not stop at eos token\n"
+        "  --device DEV           cpu | cuda | cuda:N (default cpu)\n"
         "  --tp N                 tensor parallel size (default 1)\n"
         "  --devices LIST         visible device ids, e.g. 0,1,2,3\n"
         "  --no-ple               skip PLE / Engram table\n"
@@ -49,13 +58,57 @@ std::vector<int> parse_devices(const std::string& s) {
     return out;
 }
 
+// 写 float32 .npy（v1.0，C 顺序）。
+void write_npy_f32(const std::string& path, const std::vector<float>& data,
+                   const std::vector<int64_t>& shape) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("cannot open " + path);
+    std::string header = "{'descr': '<f4', 'fortran_order': False, 'shape': (";
+    for (size_t i = 0; i < shape.size(); ++i) {
+        header += std::to_string(shape[i]);
+        if (i + 1 < shape.size()) header += ", ";
+    }
+    if (shape.size() == 1) header += ",";
+    header += "), }";
+    // 10 字节前缀 + header（含结尾 '\n'）补齐到 64 字节对齐
+    const size_t total = 10 + header.size() + 1;
+    const size_t pad = (64 - (total % 64)) % 64;
+    header.append(pad, ' ');
+    header += '\n';
+
+    out.write("\x93NUMPY", 6);
+    const char ver[2] = {1, 0};
+    out.write(ver, 2);
+    const uint16_t hlen = static_cast<uint16_t>(header.size());
+    out.write(reinterpret_cast<const char*>(&hlen), 2);
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size() * sizeof(float)));
+    if (!out) throw std::runtime_error("write failed: " + path);
+}
+
+void write_raw_f32(const std::string& path, const std::vector<float>& data) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("cannot open " + path);
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size() * sizeof(float)));
+    if (!out) throw std::runtime_error("write failed: " + path);
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir;
     std::string tokens;
+    std::string logits_out;
     int64_t max_new_tokens = 32;
     bool inspect = false;
+    bool load = false;
+    bool ignore_eos = false;
     qwen4::EngineOptions opts;
 
     for (int i = 1; i < argc; ++i) {
@@ -71,10 +124,18 @@ int main(int argc, char** argv) {
             model_dir = need("--model");
         } else if (arg == "--inspect") {
             inspect = true;
+        } else if (arg == "--load") {
+            load = true;
         } else if (arg == "--tokens") {
             tokens = need("--tokens");
         } else if (arg == "--max-new-tokens") {
             max_new_tokens = std::stoll(need("--max-new-tokens"));
+        } else if (arg == "--logits-out") {
+            logits_out = need("--logits-out");
+        } else if (arg == "--ignore-eos") {
+            ignore_eos = true;
+        } else if (arg == "--device") {
+            opts.device = need("--device");
         } else if (arg == "--tp") {
             opts.tp = std::stoi(need("--tp"));
         } else if (arg == "--devices") {
@@ -95,10 +156,15 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    if (max_new_tokens < 0) {
+        std::cerr << "--max-new-tokens 不能为负\n";
+        return 2;
+    }
 
     try {
         qwen4::Engine engine(model_dir, opts);
-        if (inspect || tokens.empty()) {
+        if (inspect || load || tokens.empty()) {
+            if (load) engine.load_weights();
             std::cout << engine.describe();
             if (tokens.empty()) return 0;
         }
@@ -106,6 +172,8 @@ int main(int argc, char** argv) {
         qwen4::Request req;
         req.prompt = parse_ids(tokens);
         req.max_new_tokens = max_new_tokens;
+        req.ignore_eos = ignore_eos;
+        req.want_logits = !logits_out.empty();
         const auto results = engine.generate({req});
         for (const auto& r : results) {
             for (size_t i = 0; i < r.tokens.size(); ++i) {
@@ -113,6 +181,20 @@ int main(int argc, char** argv) {
                 std::cout << r.tokens[i];
             }
             std::cout << "\n";
+            if (!logits_out.empty()) {
+                if (r.logits.empty()) {
+                    std::cerr << "error: logits 为空\n";
+                    return 1;
+                }
+                const std::vector<int64_t> shape{static_cast<int64_t>(r.logits.size())};
+                if (ends_with(logits_out, ".npy")) {
+                    write_npy_f32(logits_out, r.logits, shape);
+                } else {
+                    write_raw_f32(logits_out, r.logits);
+                }
+                std::cerr << "wrote logits (" << r.logits.size() << " floats) to "
+                          << logits_out << "\n";
+            }
         }
         return 0;
     } catch (const std::exception& e) {

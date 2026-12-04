@@ -118,8 +118,10 @@ def main() -> int:
     ap.add_argument("--vocab-size", type=int, default=None, help="裸二进制 logits 的词表大小")
     ap.add_argument("--engine-seq-len", type=int, default=None, help="引擎 logits 的序列长度（校验用）")
     ap.add_argument("--topk", type=int, default=5)
-    ap.add_argument("--max-abs-diff", type=float, default=0.5, help="max abs diff 阈值（默认 0.5）")
-    ap.add_argument("--min-cosine", type=float, default=0.999, help="cosine 阈值（默认 0.999）")
+    ap.add_argument("--max-abs-diff", type=float, default=1.0,
+                    help="max abs diff 阈值（默认 1.0；bf16 参考自身 bf16-vs-fp32 就有 ~1.6）")
+    ap.add_argument("--min-cosine", type=float, default=0.998,
+                    help="cosine 阈值（默认 0.998；bf16 参考自身 bf16-vs-fp32 约 0.9954）")
     ap.add_argument("--min-top5", type=int, default=5, help="top-5 重合数阈值（默认 5）")
     ap.add_argument("--json-out", default=None, help="把完整结果写到 JSON")
     args = ap.parse_args()
