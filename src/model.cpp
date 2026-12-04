@@ -15,6 +15,7 @@
 
 #include <torch/torch.h>
 
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -29,11 +30,16 @@
 #include <vector>
 
 #include "ops.hpp"
+#include "tp.hpp"
 
 namespace qwen4 {
 namespace {
 
 using torch::Tensor;
+
+// TP 调试落盘时给文件名加 rank 后缀，避免多进程互相覆盖。
+int g_tp_rank = 0;
+int g_tp_world = 1;
 
 std::string shape_str(const std::vector<int64_t>& shape) {
     std::ostringstream os;
@@ -75,6 +81,15 @@ torch::Device parse_device(const std::string& s) {
 
 // y = x @ W^T，W: [out, in]
 Tensor linear_fwd(const Tensor& x, const Tensor& w) { return torch::matmul(x, w.t()); }
+
+// rowwise 线性层：TP>1 时权重以 fp32 保存，部分和在 fp32 上累加后再转回 bf16，
+// 避免 bf16 分片求和的精度损失（TP=1 时权重仍是 bf16，走原路径）。
+Tensor linear_fwd_out(const Tensor& x, const Tensor& w) {
+    if (w.scalar_type() == torch::kFloat32) {
+        return torch::matmul(x.to(torch::kFloat32), w.t());
+    }
+    return linear_fwd(x, w);
+}
 
 // 因果 depthwise conv1d + 可选 silu。
 //   x: [B, T, C]，w: [C, 1, K]
@@ -124,11 +139,19 @@ std::vector<int64_t> to_int64_vec(const Tensor& t) {
 }
 
 // 调试：QWEN4_DUMP_DIR 设置时把中间张量落盘（name.f32 + name.shape）。
-void debug_dump(const std::string& name, const Tensor& t) {
+// TP>1 时文件名追加 .r<rank>，避免多进程互相覆盖。
+std::string dump_base(const std::string& name) {
     const char* dir = std::getenv("QWEN4_DUMP_DIR");
-    if (dir == nullptr || *dir == '\0') return;
+    if (dir == nullptr || *dir == '\0') return std::string();
+    std::string base = std::string(dir) + "/" + name;
+    if (g_tp_world > 1) base += ".r" + std::to_string(g_tp_rank);
+    return base;
+}
+
+void debug_dump(const std::string& name, const Tensor& t) {
+    const std::string base = dump_base(name);
+    if (base.empty()) return;
     auto c = t.to(torch::kCPU).to(torch::kFloat32).contiguous();
-    const std::string base = std::string(dir) + "/" + name;
     {
         std::ofstream out(base + ".f32", std::ios::binary);
         out.write(reinterpret_cast<const char*>(c.data_ptr<float>()),
@@ -142,10 +165,9 @@ void debug_dump(const std::string& name, const Tensor& t) {
 }
 
 void debug_dump_i64(const std::string& name, const Tensor& t) {
-    const char* dir = std::getenv("QWEN4_DUMP_DIR");
-    if (dir == nullptr || *dir == '\0') return;
+    const std::string base = dump_base(name);
+    if (base.empty()) return;
     auto c = t.to(torch::kCPU).to(torch::kInt64).contiguous();
-    const std::string base = std::string(dir) + "/" + name;
     {
         std::ofstream out(base + ".i64", std::ios::binary);
         out.write(reinterpret_cast<const char*>(c.data_ptr<int64_t>()),
@@ -236,6 +258,10 @@ struct PleMeta {
     int64_t head_dim = 128;
     int64_t eos = -1;
     int64_t rows_per_shard = 0;
+    // TP：n-gram 表按全局行区间切分，本 rank 持有 [row_base, row_base+rows_local)。
+    int64_t total_rows = 0;
+    int64_t rows_local = 0;
+    int64_t row_base = 0;
     std::vector<int64_t> mult;         // [ngram_size]
     std::vector<int64_t> offsets;      // [ngram_heads]
     std::vector<int64_t> vocab_sizes;  // [ngram_heads]
@@ -255,6 +281,10 @@ struct Engine::Impl {
     size_t index_tensors = 0;
     size_t index_bytes = 0;
 
+    TpContext tp;
+    int64_t tp_rank = 0;
+    int64_t tp_world = 1;
+
     torch::Device device{torch::kCPU};
     int64_t eos_token_id = -1;
 
@@ -270,9 +300,19 @@ struct Engine::Impl {
     Impl(const std::filesystem::path& dir, EngineOptions o)
         : cfg(load_text_config(dir)), opts(o), index(dir) {
         device = parse_device(opts.device);
+        tp.init(opts.tp, device, opts.devices);
+        tp_rank = tp.rank();
+        tp_world = tp.world();
+        device = tp.device();
+        g_tp_rank = static_cast<int>(tp_rank);
+        g_tp_world = static_cast<int>(tp_world);
         eos_token_id = read_eos_token_id(dir);
         validate();
     }
+
+    // 本 rank 在某个被切分维度上的 [start, len)。
+    int64_t shard_start(int64_t total) const { return tp_rank * (total / tp_world); }
+    int64_t shard_len(int64_t total) const { return total / tp_world; }
 
     // ---- 权重索引校验（不读数据，--inspect 用） ----
     void expect(const std::string& name, const std::vector<int64_t>& shape) {
@@ -294,6 +334,38 @@ struct Engine::Impl {
         const int64_t H = cfg.hidden_size;
         const int64_t HC = cfg.hc_hidden_size();
         const int64_t V = cfg.vocab_size;
+
+        // TP 可切分性检查：切分维度必须能被 tp 整除；QSA 的 KV 头不整除时复制。
+        if (tp_world > 1) {
+            auto need = [&](const char* what, int64_t total) {
+                if (total % tp_world != 0) {
+                    problems.push_back(std::string("tp: ") + what + "=" +
+                                       std::to_string(total) + " 不能被 TP=" +
+                                       std::to_string(tp_world) + " 整除");
+                }
+            };
+            need("vocab_size", V);
+            need("num_attention_heads", cfg.num_attention_heads);
+            need("linear_num_key_heads", cfg.linear_num_key_heads);
+            need("linear_num_value_heads", cfg.linear_num_value_heads);
+            need("moe_intermediate_size", cfg.moe_intermediate_size);
+            need("shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
+            need("split_ngram_parts", cfg.split_ngram_parts);
+            // QSA 局部 GQA 比例：Hq/tp 必须是 max(1, Hk/tp) 的整数倍。
+            const int64_t hq_l = cfg.num_attention_heads / tp_world;
+            const int64_t hk_l = std::max<int64_t>(1, cfg.num_key_value_heads / tp_world);
+            if (hq_l % hk_l != 0) {
+                problems.push_back("tp: QSA 局部头数 Hq=" + std::to_string(hq_l) +
+                                   " 不是 Hk=" + std::to_string(hk_l) + " 的整数倍");
+            }
+            // GDN 局部 GQA 比例：Hv/tp 必须是 Hk/tp 的整数倍。
+            const int64_t hv_l = cfg.linear_num_value_heads / tp_world;
+            const int64_t hk_gdn_l = cfg.linear_num_key_heads / tp_world;
+            if (hk_gdn_l <= 0 || hv_l % hk_gdn_l != 0) {
+                problems.push_back("tp: GDN 局部头数 Hv=" + std::to_string(hv_l) +
+                                   " 不是 Hk=" + std::to_string(hk_gdn_l) + " 的整数倍");
+            }
+        }
 
         expect("model.language_model.embed_tokens.weight", {V, H});
         expect("lm_head.weight", {V, H});
@@ -384,25 +456,63 @@ struct Engine::Impl {
     struct Loader {
         const WeightIndex& index;
         torch::Device device;
+        int64_t tp = 1;
+        int64_t rank = 0;
         size_t tensors = 0;
-        size_t bytes = 0;
+        size_t bytes = 0;  // 实际搬到计算设备的字节数（TP 下为分片大小）
 
-        Tensor load_cpu(const std::string& name) {
+        // mmap 上的只读 view，不搬设备、不计账。
+        Tensor view(const std::string& name) {
             const TensorInfo* info = index.find(name);
             TORCH_CHECK(info != nullptr, "missing tensor: ", name);
             auto options = torch::TensorOptions().dtype(scalar_type(info->dtype));
-            Tensor t = torch::from_blob(const_cast<void*>(index.data(*info)), info->shape, options);
+            return torch::from_blob(const_cast<void*>(index.data(*info)), info->shape, options);
+        }
+
+        // 计账 + 可选 (1+w) + 搬设备。
+        Tensor finish(Tensor t, bool plus_one) {
             ++tensors;
-            bytes += info->nbytes();
+            bytes += static_cast<size_t>(t.numel()) * t.element_size();
+            if (plus_one) t = t.to(torch::kFloat32) + 1.0;
+            if (device.is_cuda()) t = t.to(device);
+            return t;
+        }
+
+        // 常驻主机内存（PLE n-gram 表分片）。
+        Tensor load_cpu(const std::string& name) {
+            Tensor t = view(name);
+            ++tensors;
+            bytes += static_cast<size_t>(t.numel()) * t.element_size();
             return t;
         }
 
         // plus_one: Qwen4MoeTextRMSNorm 的 (1 + w) 约定，转 fp32 保存。
         Tensor load(const std::string& name, bool plus_one = false) {
-            Tensor t = load_cpu(name);
-            if (plus_one) t = t.to(torch::kFloat32) + 1.0;
-            if (device.is_cuda()) t = t.to(device);
-            return t;
+            return finish(view(name), plus_one);
+        }
+
+        // 沿 dim 取 [start, start+len) 切片；tp==1 时 start/len 覆盖整维，narrow 是零拷贝 view。
+        Tensor load_part(const std::string& name, int64_t dim, int64_t start, int64_t len,
+                         bool plus_one = false) {
+            Tensor t = view(name).narrow(dim, start, len);
+            if (tp > 1) t = t.contiguous();
+            return finish(t, plus_one);
+        }
+
+        // 按第 0 维（输出维）切分。
+        Tensor load_rows(const std::string& name, bool plus_one = false) {
+            Tensor t = view(name);
+            const int64_t total = t.size(0);
+            TORCH_CHECK(total % tp == 0, name, ": 输出维 ", total, " 不能被 TP=", tp, " 整除");
+            return load_part(name, 0, rank * (total / tp), total / tp, plus_one);
+        }
+
+        // 按第 1 维（输入维）切分。
+        Tensor load_cols(const std::string& name, bool plus_one = false) {
+            Tensor t = view(name);
+            const int64_t total = t.size(1);
+            TORCH_CHECK(total % tp == 0, name, ": 输入维 ", total, " 不能被 TP=", tp, " 整除");
+            return load_part(name, 1, rank * (total / tp), total / tp, plus_one);
         }
     };
 
@@ -420,30 +530,75 @@ struct Engine::Impl {
         lw.attn_hc = load_hc(L, p + "attn_hyper_connection.", true);
         lw.mlp_hc = load_hc(L, p + "mlp_hyper_connection.", true);
 
+        // MoE：router 与 shared_expert_gate 复制；专家按 TP 切中间维
+        // （gate_up 切输出维、down 切输入维），输出 all-reduce。
+        // 注意 gate_up_proj 的输出是 [gate(inter) | up(inter)] 两段，
+        // 必须分别切再拼接，不能直接按 2*inter 切（否则某 rank 只拿到 gate 或 up）。
+        const int64_t inter_l = cfg.moe_intermediate_size / tp_world;
+        const int64_t shared_l = cfg.shared_expert_intermediate_size / tp_world;
         lw.moe_gate = L.load(p + "mlp.gate.weight");
-        lw.experts_gate_up = L.load(p + "mlp.experts.gate_up_proj");
-        lw.experts_down = L.load(p + "mlp.experts.down_proj");
-        lw.shared_gate = L.load(p + "mlp.shared_expert.gate_proj.weight");
-        lw.shared_up = L.load(p + "mlp.shared_expert.up_proj.weight");
-        lw.shared_down = L.load(p + "mlp.shared_expert.down_proj.weight");
+        {
+            const std::string name = p + "mlp.experts.gate_up_proj";
+            const int64_t off = shard_start(cfg.moe_intermediate_size);
+            auto g = L.load_part(name, /*dim=*/1, off, inter_l);
+            auto u = L.load_part(name, /*dim=*/1, cfg.moe_intermediate_size + off, inter_l);
+            lw.experts_gate_up = torch::cat({g, u}, /*dim=*/1);
+        }
+        lw.experts_down = L.load_part(p + "mlp.experts.down_proj", /*dim=*/2,
+                                      shard_start(cfg.moe_intermediate_size), inter_l);
+        lw.shared_gate = L.load_part(p + "mlp.shared_expert.gate_proj.weight", /*dim=*/0,
+                                     shard_start(cfg.shared_expert_intermediate_size), shared_l);
+        lw.shared_up = L.load_part(p + "mlp.shared_expert.up_proj.weight", /*dim=*/0,
+                                   shard_start(cfg.shared_expert_intermediate_size), shared_l);
+        lw.shared_down = L.load_part(p + "mlp.shared_expert.down_proj.weight", /*dim=*/1,
+                                     shard_start(cfg.shared_expert_intermediate_size), shared_l);
         lw.shared_expert_gate = L.load(p + "mlp.shared_expert_gate.weight");
 
         lw.is_linear = cfg.is_linear_layer(l);
         if (lw.is_linear) {
-            lw.in_proj_qkv = L.load(p + "linear_attn.in_proj_qkv.weight");
-            lw.in_proj_z = L.load(p + "linear_attn.in_proj_z.weight");
-            lw.in_proj_b = L.load(p + "linear_attn.in_proj_b.weight");
-            lw.in_proj_a = L.load(p + "linear_attn.in_proj_a.weight");
-            lw.conv1d = L.load(p + "linear_attn.conv1d.weight");
-            lw.A_log = L.load(p + "linear_attn.A_log");
-            lw.dt_bias = L.load(p + "linear_attn.dt_bias");
-            lw.gdn_norm = L.load(p + "linear_attn.norm.weight");
-            lw.out_proj = L.load(p + "linear_attn.out_proj.weight");
+            // GDN：Q/K 头 16、V 头 32，TP=8 时每卡 2 个 QK 头 + 4 个 V 头。
+            // in_proj_qkv 的输出是 [Q | K | V] 三段，需要分别切再拼接。
+            const int64_t Hk = cfg.linear_num_key_heads;
+            const int64_t Hv = cfg.linear_num_value_heads;
+            const int64_t Dk = cfg.linear_key_head_dim;
+            const int64_t Dv = cfg.linear_value_head_dim;
+            const int64_t qk_l = (Hk / tp_world) * Dk;
+            const int64_t v_l = (Hv / tp_world) * Dv;
+            const int64_t qk_off = shard_start(Hk * Dk);
+            const int64_t v_off = shard_start(Hv * Dv);
+            auto cat3 = [&](const std::string& name, int64_t dim) {
+                auto q = L.load_part(name, dim, qk_off, qk_l);
+                auto k = L.load_part(name, dim, Hk * Dk + qk_off, qk_l);
+                auto v = L.load_part(name, dim, 2 * Hk * Dk + v_off, v_l);
+                return torch::cat({q, k, v}, dim);
+            };
+            lw.in_proj_qkv = cat3(p + "linear_attn.in_proj_qkv.weight", /*dim=*/0);
+            lw.conv1d = cat3(p + "linear_attn.conv1d.weight", /*dim=*/0);
+            lw.in_proj_z = L.load_part(p + "linear_attn.in_proj_z.weight", /*dim=*/0, v_off, v_l);
+            lw.in_proj_b = L.load_part(p + "linear_attn.in_proj_b.weight", /*dim=*/0,
+                                       shard_start(Hv), Hv / tp_world);
+            lw.in_proj_a = L.load_part(p + "linear_attn.in_proj_a.weight", /*dim=*/0,
+                                       shard_start(Hv), Hv / tp_world);
+            lw.A_log = L.load_part(p + "linear_attn.A_log", /*dim=*/0, shard_start(Hv),
+                                   Hv / tp_world);
+            lw.dt_bias = L.load_part(p + "linear_attn.dt_bias", /*dim=*/0, shard_start(Hv),
+                                     Hv / tp_world);
+            lw.gdn_norm = L.load(p + "linear_attn.norm.weight");  // 按 head_dim 归一化，复制
+            lw.out_proj = L.load_part(p + "linear_attn.out_proj.weight", /*dim=*/1, v_off, v_l);
+            // rowwise 层：TP>1 时用 fp32 权重算部分和，避免 bf16 分片求和误差。
+            if (tp_world > 1) lw.out_proj = lw.out_proj.to(torch::kFloat32);
         } else {
-            lw.q_proj = L.load(p + "self_attn.q_proj.weight");
+            // QSA：Q 头 16 可切；KV 头 2 不整除 TP=8，整份复制，前向只取本 rank 需要的头。
+            const int64_t Hq = cfg.num_attention_heads;
+            const int64_t D = cfg.head_dim;
+            const int64_t qdim_l = (Hq / tp_world) * D;
+            lw.q_proj = L.load_part(p + "self_attn.q_proj.weight", /*dim=*/0,
+                                    shard_start(2 * Hq * D), 2 * qdim_l);
             lw.k_proj = L.load(p + "self_attn.k_proj.weight");
             lw.v_proj = L.load(p + "self_attn.v_proj.weight");
-            lw.o_proj = L.load(p + "self_attn.o_proj.weight");
+            lw.o_proj = L.load_part(p + "self_attn.o_proj.weight", /*dim=*/1,
+                                    shard_start(Hq * D), qdim_l);
+            if (tp_world > 1) lw.o_proj = lw.o_proj.to(torch::kFloat32);
             lw.q_norm = L.load(p + "self_attn.q_norm.weight", /*plus_one=*/true);
             lw.k_norm = L.load(p + "self_attn.k_norm.weight", /*plus_one=*/true);
             lw.indexer_qk = L.load(p + "self_attn.indexer.index_qk_proj.weight");
@@ -455,14 +610,18 @@ struct Engine::Impl {
             lw.has_ple = true;
             ple_layer = l;
             const std::string q = p + "ple.";
+            // PLE 投影层很小（~40MB），整份复制；只有 40GB 的 n-gram 表按行切分。
             lw.ple_key_proj = L.load(q + "key_proj.weight");
             lw.ple_value_proj = L.load(q + "value_proj.weight");
             lw.ple_norm_key = L.load(q + "norm_key.weight", true);
             lw.ple_norm_query = L.load(q + "norm_query.weight", true);
             lw.ple_norm_conv = L.load(q + "norm_conv.weight", true);
             lw.ple_conv1d = L.load(q + "conv1d.weight");
-            lw.ple_shards.reserve(static_cast<size_t>(cfg.split_ngram_parts));
-            for (int64_t s = 0; s < cfg.split_ngram_parts; ++s) {
+            const int64_t parts = cfg.split_ngram_parts;
+            const int64_t parts_l = parts / tp_world;
+            const int64_t first = tp_rank * parts_l;
+            lw.ple_shards.reserve(static_cast<size_t>(parts_l));
+            for (int64_t s = first; s < first + parts_l; ++s) {
                 lw.ple_shards.push_back(L.load_cpu(
                     q + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight"));
             }
@@ -482,6 +641,9 @@ struct Engine::Impl {
         ple.offsets = to_int64_vec(L.load_cpu(q + "ple_embedding.ngram_heads_offsets"));
         ple.vocab_sizes = to_int64_vec(L.load_cpu(q + "ple_embedding.ngram_heads_vocab_sizes"));
         ple.rows_per_shard = w.layers[static_cast<size_t>(ple_layer)].ple_shards[0].size(0);
+        ple.total_rows = cfg.split_ngram_parts * ple.rows_per_shard;
+        ple.rows_local = ple.total_rows / tp_world;
+        ple.row_base = tp_rank * ple.rows_local;
         TORCH_CHECK(static_cast<int64_t>(ple.mult.size()) == ple.ngram_size,
                     "PLE layer_multipliers 长度不符");
         TORCH_CHECK(static_cast<int64_t>(ple.offsets.size()) == ple.ngram_heads,
@@ -493,10 +655,13 @@ struct Engine::Impl {
     void load_weights() {
         if (loaded) return;
         const auto t0 = std::chrono::steady_clock::now();
-        Loader L{index, device};
+        Loader L{index, device, tp_world, tp_rank};
 
-        w.embed = L.load("model.language_model.embed_tokens.weight");
-        w.lm_head = L.load("lm_head.weight");
+        // 词表并行：embed / lm_head 按词表维切分，前向 gather 后 all-reduce / all-gather。
+        const int64_t V = cfg.vocab_size;
+        w.embed = L.load_part("model.language_model.embed_tokens.weight", /*dim=*/0,
+                              shard_start(V), shard_len(V));
+        w.lm_head = L.load_part("lm_head.weight", /*dim=*/0, shard_start(V), shard_len(V));
         w.mixer = load_hc(L, "model.language_model.hyper_connection_mixer.", false);
         // mixer 没有 block_inject_weight；ops::hyper_connection 需要占位，用零张量。
         w.mixer.inject = torch::zeros(
@@ -583,8 +748,12 @@ struct Engine::Impl {
         const int64_t hidden = cfg.hidden_size, hc = cfg.hc_count;
         auto nids = compute_ngram_ids(ids);  // [1, T, ngram_heads] int64 CPU
         debug_dump_i64("ngram_ids", nids);
-        auto emb = ops::ple_embedding_gather(nids, lw.ple_shards, ple.rows_per_shard);
+        // TP：n-gram 表按全局行区间切分，本 rank 只 gather 自己那 1/tp 行；
+        // 越界 id 在 ple_embedding_gather 里自然落到零，all-reduce 后得到完整嵌入。
+        auto local_ids = nids - ple.row_base;
+        auto emb = ops::ple_embedding_gather(local_ids, lw.ple_shards, ple.rows_per_shard);
         emb = emb.to(h.device());  // [1, T, ple_embed_dim]
+        tp.all_reduce_sum(emb);
 
         auto key = ops::rms_norm_grouped(linear_fwd(emb, lw.ple_key_proj), lw.ple_norm_key,
                                          hidden, cfg.rms_norm_eps);
@@ -611,11 +780,13 @@ struct Engine::Impl {
     // ---- Gated DeltaNet ----
     Tensor gdn_forward(const LayerWeights& lw, const Tensor& x) {
         const int64_t B = x.size(0), T = x.size(1);
-        const int64_t Hk = cfg.linear_num_key_heads, Hv = cfg.linear_num_value_heads;
+        // TP：QK 头 16/tp、V 头 32/tp；局部 GQA 比例 Hv_l/Hk_l 与全局一致（2:1）。
+        const int64_t Hk = cfg.linear_num_key_heads / tp_world;
+        const int64_t Hv = cfg.linear_num_value_heads / tp_world;
         const int64_t Dk = cfg.linear_key_head_dim, Dv = cfg.linear_value_head_dim;
 
         auto qkv = causal_conv1d(linear_fwd(x, lw.in_proj_qkv), lw.conv1d, /*dilation=*/1,
-                                 /*silu=*/true);  // [B, T, conv_dim]
+                                 /*silu=*/true);  // [B, T, conv_dim/tp]
         auto q = qkv.narrow(-1, 0, Hk * Dk).reshape({B, T, Hk, Dk});
         auto k = qkv.narrow(-1, Hk * Dk, Hk * Dk).reshape({B, T, Hk, Dk});
         auto v = qkv.narrow(-1, 2 * Hk * Dk, Hv * Dv).reshape({B, T, Hv, Dv});
@@ -636,21 +807,32 @@ struct Engine::Impl {
         auto normed = ops::rms_norm(o, lw.gdn_norm, cfg.rms_norm_eps);
         o = (normed.to(torch::kFloat32) * torch::sigmoid(z.to(torch::kFloat32)))
                 .to(x.scalar_type());
-        return linear_fwd(o.reshape({B, T, Hv * Dv}), lw.out_proj);
+        // out_proj 是 rowwise（按输入维切分），输出是部分和，all-reduce 后各 rank 一致。
+        auto out = linear_fwd_out(o.reshape({B, T, Hv * Dv}), lw.out_proj);
+        tp.all_reduce_sum(out);
+        return out.to(x.scalar_type());
     }
 
     // ---- QSA ----
     Tensor qsa_forward(const LayerWeights& lw, const Tensor& x, const Tensor& positions) {
         const int64_t B = x.size(0), T = x.size(1);
-        const int64_t Hq = cfg.num_attention_heads, Hk = cfg.num_key_value_heads, D = cfg.head_dim;
+        const int64_t Hq = cfg.num_attention_heads / tp_world;
+        const int64_t Hk = std::max<int64_t>(1, cfg.num_key_value_heads / tp_world);
+        const int64_t D = cfg.head_dim;
+        // 全局 q 头 -> kv 头的映射：每 (Hq/Hk) 个 q 头共享一个 kv 头。
+        const int64_t kv_head_start =
+            (tp_rank * Hq) / (cfg.num_attention_heads / cfg.num_key_value_heads);
 
         auto qg = linear_fwd(x, lw.q_proj).view({B, T, Hq, 2, D});
         auto q = qg.select(3, 0).contiguous();     // [B, T, Hq, D]
         auto gate = qg.select(3, 1).contiguous();  // [B, T, Hq, D]
         q = ops::rms_norm(q, lw.q_norm, cfg.rms_norm_eps);
-        auto k = ops::rms_norm(linear_fwd(x, lw.k_proj).view({B, T, Hk, D}), lw.k_norm,
+        // KV 头整份复制在每张卡上，这里只取本 rank 需要的 Hk 个头。
+        auto k_w = lw.k_proj.narrow(0, kv_head_start * D, Hk * D);
+        auto v_w = lw.v_proj.narrow(0, kv_head_start * D, Hk * D);
+        auto k = ops::rms_norm(linear_fwd(x, k_w).view({B, T, Hk, D}), lw.k_norm,
                                cfg.rms_norm_eps);
-        auto v = linear_fwd(x, lw.v_proj).view({B, T, Hk, D});
+        auto v = linear_fwd(x, v_w).view({B, T, Hk, D});
 
         q = q.transpose(1, 2);  // [B, Hq, T, D]
         k = k.transpose(1, 2);  // [B, Hk, T, D]
@@ -663,7 +845,10 @@ struct Engine::Impl {
                                     1.0 / std::sqrt(static_cast<double>(D)));
         o = o * torch::sigmoid(gate.transpose(1, 2));
         o = o.transpose(1, 2).reshape({B, T, Hq * D});
-        return linear_fwd(o, lw.o_proj);
+        // o_proj 是 rowwise，输出部分和 all-reduce。
+        auto out = linear_fwd_out(o, lw.o_proj);
+        tp.all_reduce_sum(out);
+        return out.to(x.scalar_type());
     }
 
     // ---- DecoderLayer ----
@@ -680,10 +865,18 @@ struct Engine::Impl {
         auto hc2 = ops::hyper_connection(h, lw.mlp_hc.norm, lw.mlp_hc.down, lw.mlp_hc.up,
                                          lw.mlp_hc.inject, cfg.hc_count, cfg.hidden_size,
                                          cfg.hc_lowrank, cfg.rms_norm_eps);
-        auto m = ops::moe_forward(hc2.mixed, lw.moe_gate, lw.experts_gate_up, lw.experts_down,
+        // MoE 按中间维切分：每卡只算 1/tp 的专家中间维，输出部分和 all-reduce。
+        // router（moe_gate）与 shared_expert_gate 复制，各 rank 路由结果一致。
+        // TP>1 时输入转 fp32，让 moe_forward 返回 fp32 部分和（内部本来就是 fp32 计算），
+        // 避免 bf16 分片求和的精度损失。
+        auto moe_in = tp_world > 1 ? hc2.mixed.to(torch::kFloat32) : hc2.mixed;
+        auto m = ops::moe_forward(moe_in, lw.moe_gate, lw.experts_gate_up, lw.experts_down,
                                   lw.shared_gate, lw.shared_up, lw.shared_down,
                                   lw.shared_expert_gate, cfg.num_experts, cfg.num_experts_per_tok,
-                                  cfg.moe_intermediate_size, cfg.hidden_size, cfg.norm_topk_prob);
+                                  cfg.moe_intermediate_size / tp_world, cfg.hidden_size,
+                                  cfg.norm_topk_prob);
+        tp.all_reduce_sum(m);
+        m = m.to(hc2.mixed.scalar_type());
         h = h + (m.unsqueeze(-2) * hc2.inj.unsqueeze(-1)).flatten(-2);
         return h;
     }
@@ -697,7 +890,21 @@ struct Engine::Impl {
                                     torch::TensorOptions().dtype(torch::kLong))
                        .clone()
                        .to(device);
-        auto h = w.embed.index_select(0, idt).reshape({1, T, cfg.hidden_size});
+        // 词表并行 embedding：本 rank 只持有 [rank*V/tp, (rank+1)*V/tp) 行，
+        // 越界 token 置零后 all-reduce 得到完整 embedding。
+        Tensor h;
+        if (tp_world > 1) {
+            const int64_t V_l = cfg.vocab_size / tp_world;
+            auto local = idt - tp_rank * V_l;
+            auto valid = (local >= 0) & (local < V_l);
+            auto safe = local.clamp(0, V_l - 1);
+            h = w.embed.index_select(0, safe);  // [T, hidden]
+            h = h * valid.unsqueeze(-1).to(h.scalar_type());
+            tp.all_reduce_sum(h);
+        } else {
+            h = w.embed.index_select(0, idt);
+        }
+        h = h.reshape({1, T, cfg.hidden_size});
         h = h.repeat({1, 1, cfg.hc_count});  // [1, T, hc*hidden]
         debug_dump("emb", h);
 
@@ -711,7 +918,9 @@ struct Engine::Impl {
                                            w.mixer.inject, cfg.hc_count, cfg.hidden_size,
                                            cfg.hc_lowrank, cfg.rms_norm_eps);
         debug_dump("mixer", mixer.mixed);
-        return linear_fwd(mixer.mixed, w.lm_head);  // [1, T, vocab]
+        // 词表并行 lm_head：本 rank 算 [1,T,V/tp]，all-gather 拼成完整 logits。
+        auto logits = linear_fwd(mixer.mixed, w.lm_head);
+        return tp.all_gather_last_dim(logits);  // [1, T, vocab]
     }
 };
 
@@ -756,11 +965,27 @@ std::string Engine::describe() const {
     os << "  index-check=" << impl_->index_tensors << " tensors, "
        << (impl_->index_bytes >> 20) << " MiB\n";
     os << "  device=" << impl_->opts.device << " eos=" << impl_->eos_token_id << "\n";
+    if (impl_->tp_world > 1) {
+        os << "  tp=" << impl_->tp_world << " rank=" << impl_->tp_rank << "/"
+           << impl_->tp_world << " device=" << impl_->device.str()
+           << " (每卡只加载 1/" << impl_->tp_world << " 权重)\n";
+    }
     if (impl_->loaded) {
         os << "  loaded=" << impl_->load_tensors << " tensors, "
-           << (impl_->load_bytes >> 20) << " MiB in " << impl_->load_seconds << "s\n";
+           << (impl_->load_bytes >> 20) << " MiB in " << impl_->load_seconds << "s";
+        if (impl_->tp_world > 1) {
+            os << " (per-rank shard, 1/" << impl_->tp_world << " of "
+               << (impl_->index_bytes >> 20) << " MiB)";
+        }
+        os << "\n";
     } else {
         os << "  loaded=no (weights are loaded lazily on first generate)\n";
+    }
+    if (impl_->device.is_cuda()) {
+        const auto stats =
+            c10::cuda::CUDACachingAllocator::getDeviceStats(impl_->device.index());
+        os << "  cuda mem: allocated=" << (stats.allocated_bytes[0].current >> 20)
+           << " MiB reserved=" << (stats.reserved_bytes[0].current >> 20) << " MiB\n";
     }
     if (impl_->problems.empty()) {
         os << "  validation: OK\n";
