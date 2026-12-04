@@ -585,8 +585,8 @@ struct Engine::Impl {
                                      Hv / tp_world);
             lw.gdn_norm = L.load(p + "linear_attn.norm.weight");  // 按 head_dim 归一化，复制
             lw.out_proj = L.load_part(p + "linear_attn.out_proj.weight", /*dim=*/1, v_off, v_l);
-            // rowwise 层：TP>1 时用 fp32 权重算部分和，避免 bf16 分片求和误差。
-            if (tp_world > 1) lw.out_proj = lw.out_proj.to(torch::kFloat32);
+            // rowwise 层：TP=1 与 TP>1 都保持 bf16 权重，走同一条数值路径。
+            // 分片部分和在 all_reduce_sum 内部用 fp32 累加，再转回 bf16。
         } else {
             // QSA：Q 头 16 可切；KV 头 2 不整除 TP=8，整份复制，前向只取本 rank 需要的头。
             const int64_t Hq = cfg.num_attention_heads;
@@ -598,7 +598,6 @@ struct Engine::Impl {
             lw.v_proj = L.load(p + "self_attn.v_proj.weight");
             lw.o_proj = L.load_part(p + "self_attn.o_proj.weight", /*dim=*/1,
                                     shard_start(Hq * D), qdim_l);
-            if (tp_world > 1) lw.o_proj = lw.o_proj.to(torch::kFloat32);
             lw.q_norm = L.load(p + "self_attn.q_norm.weight", /*plus_one=*/true);
             lw.k_norm = L.load(p + "self_attn.k_norm.weight", /*plus_one=*/true);
             lw.indexer_qk = L.load(p + "self_attn.indexer.index_qk_proj.weight");
@@ -867,9 +866,8 @@ struct Engine::Impl {
                                          cfg.hc_lowrank, cfg.rms_norm_eps);
         // MoE 按中间维切分：每卡只算 1/tp 的专家中间维，输出部分和 all-reduce。
         // router（moe_gate）与 shared_expert_gate 复制，各 rank 路由结果一致。
-        // TP>1 时输入转 fp32，让 moe_forward 返回 fp32 部分和（内部本来就是 fp32 计算），
-        // 避免 bf16 分片求和的精度损失。
-        auto moe_in = tp_world > 1 ? hc2.mixed.to(torch::kFloat32) : hc2.mixed;
+        // 输入保持 bf16：与 TP=1 的 router 输入、输出舍入点完全一致。
+        auto moe_in = hc2.mixed;
         auto m = ops::moe_forward(moe_in, lw.moe_gate, lw.experts_gate_up, lw.experts_down,
                                   lw.shared_gate, lw.shared_up, lw.shared_down,
                                   lw.shared_expert_gate, cfg.num_experts, cfg.num_experts_per_tok,
