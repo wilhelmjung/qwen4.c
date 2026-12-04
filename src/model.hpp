@@ -1,5 +1,7 @@
 #pragma once
 
+#include <torch/torch.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -37,6 +39,34 @@ struct Result {
     std::vector<float> logits;  // [vocab]，仅 want_logits 时填充
 };
 
+// 增量解码状态：prefill 一次填充，之后每个 token 只做 O(1) 的单步前向。
+//
+// 40 层 = 30 × GatedDeltaNet（线性注意力）+ 10 × QSA（full attention）：
+//   * GDN 每层持有 recurrent state S [B, Hv, Dk, Dv] fp32（TP=1 时 2 MiB/层）
+//     和 causal conv 历史 [B, (K-1)*dilation, conv_dim]（K=4, dilation=1）。
+//   * QSA 每层持有 KV cache [B, Hk, capacity, D] bf16，按需倍增扩容；
+//     capacity 是已分配长度，实际有效长度等于 position。
+//   * PLE（层 2）持有 dilated conv 历史 [B, (K-1)*dilation, hc*hidden]
+//     （K=4, dilation=ngram_size=3）。
+//   * position 是已处理 token 数，也是下一个 token 的 RoPE 位置。
+//   * ids / since_eos 供 PLE 的 n-gram 哈希在 decode 时只算最后一个位置。
+//
+// 状态向量按全局层号索引（40 项），非对应类型的层留空（undefined），
+// 这样前向可以直接用层号取状态。所有张量都在 Engine 的计算设备上；
+// state 由 Engine::create_state() 创建，也可以默认构造后交给
+// forward_prefill() 惰性初始化。
+struct DecodeState {
+    std::vector<torch::Tensor> gdn_state;  // 30 × [B, Hv, Dk, Dv] fp32
+    std::vector<torch::Tensor> gdn_conv;   // 30 × [B, (K-1)*dilation, conv_dim] bf16
+    std::vector<torch::Tensor> qsa_k;      // 10 × [B, Hk, capacity, D] bf16
+    std::vector<torch::Tensor> qsa_v;      // 10 × [B, Hk, capacity, D] bf16
+    torch::Tensor ple_conv;                // [B, (K-1)*dilation, hc*hidden] bf16
+    int64_t position = 0;                  // 已处理 token 数
+    int64_t kv_capacity = 0;               // QSA KV cache 已分配长度
+    std::vector<int64_t> ids;              // 已处理 token（PLE n-gram 用）
+    int64_t since_eos = 0;                 // 距上一个 eos 的 token 数（PLE 分段）
+};
+
 class Engine {
 public:
     explicit Engine(const std::filesystem::path& model_dir, EngineOptions options = {});
@@ -49,8 +79,16 @@ public:
     std::string describe() const;
     // 显式加载权重（--load）。generate() 会自动调用，重复调用无副作用。
     void load_weights();
-    // 前向 + 贪心生成。
+    // 前向 + 贪心生成（prefill 一次 + 循环 decode）。
     std::vector<Result> generate(const std::vector<Request>& requests);
+
+    // ---- 增量解码接口 ----
+    // 创建零初始化的解码状态（分配 GDN state / conv 历史；KV cache 延迟分配）。
+    DecodeState create_state() const;
+    // prefill：一次处理整个 prompt，填充 state，返回最后位置 logits [vocab]。
+    std::vector<float> forward_prefill(const std::vector<int64_t>& tokens, DecodeState& state);
+    // decode：处理单个 token（需先 prefill），返回 logits [vocab]。
+    std::vector<float> forward_step(int64_t token, DecodeState& state);
 
 private:
     struct Impl;
