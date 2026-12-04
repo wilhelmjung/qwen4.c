@@ -1,0 +1,11 @@
+build/
+*.o
+*.so
+*.a
+__pycache__/
+*.pyc
+.venv/
+models/
+*.safetensors
+*.log
+.DS_Store
