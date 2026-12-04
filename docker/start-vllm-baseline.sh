@@ -11,6 +11,10 @@
 #     `GPU driver error 2: out of memory`；加 --enforce-eager 后通过。
 #   * A800 是 SM80：recipe 里的 --kv-cache-dtype nvfp4 与
 #     --attention-config.indexer_kv_dtype fp8 需要 SM90+，这里不传。
+#   * vLLM V1 默认 enable_prefix_caching=True，rsi-eval 契约要求
+#     prefix_cache: disabled，必须显式 --no-enable-prefix-caching。
+#   * --max-model-len 131072 才能容纳 65536 输入 + 512 输出。
+#   * --served-model-name 必须与 rsi-eval target 的 model 字段一致。
 #
 # 用法：start-vllm-baseline.sh [GPU列表] [TP] [端口] [容器名]
 # 例：  start-vllm-baseline.sh 1,2,3,4 4 30001
@@ -23,6 +27,7 @@ NAME=${4:-vllm-base}
 MODEL=${MODEL:-/models/Qwen4-35B-A3B}
 IMAGE=${IMAGE:-vllm/vllm-openai:qwen4}
 COMPAT=${COMPAT:-/root/cuda-compat-580}
+SERVED_NAME=${SERVED_NAME:-Qwen4-35B-A3B}
 
 echo "== GPU state before start =="
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
@@ -47,12 +52,13 @@ docker run -d --name "$NAME" --gpus all --ipc=host --shm-size=64g \
   "$IMAGE" \
   --model "$MODEL" \
   --trust-remote-code \
-  --enable-prefix-caching \
+  --no-enable-prefix-caching \
   --tensor-parallel-size "$TP" \
-  --max-model-len 65536 \
+  --max-model-len 131072 \
   --disable-flashinfer-autotune \
   --language-model-only \
   --enforce-eager \
   --gpu-memory-utilization 0.85 \
-  --served-model-name qwen4
+  --served-model-name "$SERVED_NAME"
 echo "started $NAME on GPUs $GPUS tp=$TP port=$PORT image=$IMAGE"
+echo "wait for /health 200 (~3 min): curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${PORT}/health"

@@ -15,6 +15,7 @@ add_executable(qwen4
     src/safetensors.cpp
     src/model.cpp
     src/ops.cpp
+    src/server.cpp
 )
 target_compile_features(qwen4 PRIVATE cxx_std_20)
 target_include_directories(qwen4 PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)

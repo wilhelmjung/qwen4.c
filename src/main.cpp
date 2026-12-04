@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model.hpp"
+#include "server.hpp"
 
 namespace {
 
@@ -20,9 +21,13 @@ void usage() {
         "  qwen4 --model DIR --inspect\n"
         "  qwen4 --model DIR --tokens 1,2,3 --max-new-tokens 32\n"
         "  qwen4 --model DIR --tokens 1,2,3 --max-new-tokens 0 --logits-out /tmp/logits.npy\n"
+        "  qwen4 --model DIR --serve --port 30008\n"
         "\n"
         "Options:\n"
         "  --model DIR            model directory (config.json + safetensors)\n"
+        "  --serve                run the resident OpenAI-compatible HTTP server\n"
+        "  --port N               server port (default 30008)\n"
+        "  --host ADDR            server bind address (default 0.0.0.0)\n"
         "  --inspect              load and validate weight index, print summary\n"
         "  --load                 actually load weights (prints load stats)\n"
         "  --tokens IDS           comma-separated prompt token ids\n"
@@ -109,6 +114,9 @@ int main(int argc, char** argv) {
     bool inspect = false;
     bool load = false;
     bool ignore_eos = false;
+    bool serve = false;
+    int serve_port = 30008;
+    std::string serve_host = "0.0.0.0";
     qwen4::EngineOptions opts;
 
     for (int i = 1; i < argc; ++i) {
@@ -124,6 +132,12 @@ int main(int argc, char** argv) {
             model_dir = need("--model");
         } else if (arg == "--inspect") {
             inspect = true;
+        } else if (arg == "--serve") {
+            serve = true;
+        } else if (arg == "--port") {
+            serve_port = std::stoi(need("--port"));
+        } else if (arg == "--host") {
+            serve_host = need("--host");
         } else if (arg == "--load") {
             load = true;
         } else if (arg == "--tokens") {
@@ -160,9 +174,23 @@ int main(int argc, char** argv) {
         std::cerr << "--max-new-tokens 不能为负\n";
         return 2;
     }
+    if (serve && (serve_port <= 0 || serve_port > 65535)) {
+        std::cerr << "--port 必须在 1..65535 之间\n";
+        return 2;
+    }
 
     try {
         qwen4::Engine engine(model_dir, opts);
+        if (serve) {
+            // 常驻服务：启动时显式加载权重，让加载错误在启动阶段暴露，
+            // 而不是拖到第一个请求。
+            engine.load_weights();
+            std::cout << engine.describe();
+            qwen4::ServerOptions sopts;
+            sopts.host = serve_host;
+            sopts.port = serve_port;
+            return qwen4::run_server(engine, sopts);
+        }
         if (inspect || load || tokens.empty()) {
             if (load) engine.load_weights();
             std::cout << engine.describe();
