@@ -1,0 +1,497 @@
+#include "ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace qwen4::ops {
+namespace {
+
+inline torch::Tensor to_f32(const torch::Tensor& t) { return t.to(torch::kFloat32); }
+
+inline torch::Tensor cast_back(const torch::Tensor& y, const torch::Tensor& like) {
+    return y.to(like.scalar_type());
+}
+
+inline torch::Tensor silu_act(const torch::Tensor& x) { return x * torch::sigmoid(x); }
+
+// splitmix64：PLE n-gram 哈希的乘子来源。
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+inline bool is_prime(int64_t n) {
+    if (n < 2) return false;
+    if (n % 2 == 0) return n == 2;
+    for (int64_t d = 3; d * d <= n; d += 2) {
+        if (n % d == 0) return false;
+    }
+    return true;
+}
+
+inline int64_t prev_prime(int64_t n) {
+    if (n < 2) return 2;
+    while (n > 2 && !is_prime(n)) --n;
+    return n;
+}
+
+}  // namespace
+
+// ===========================================================================
+// 1. RMSNorm
+// ===========================================================================
+torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
+    TORCH_CHECK(x.dim() >= 1, "rms_norm: x 至少 1 维");
+    const int64_t D = x.size(-1);
+    TORCH_CHECK(weight.numel() == D, "rms_norm: weight 元素数 ", weight.numel(),
+                " 与最后一维 ", D, " 不符");
+    auto xf = to_f32(x);
+    auto wf = to_f32(weight).reshape({D});
+    auto ms = (xf * xf).mean(-1, /*keepdim=*/true);
+    auto y = xf * torch::rsqrt(ms + eps) * wf;
+    return cast_back(y, x);
+}
+
+// ===========================================================================
+// 2. 分组 RMSNorm
+// ===========================================================================
+torch::Tensor rms_norm_grouped(const torch::Tensor& x, const torch::Tensor& weight,
+                               int64_t group_size, double eps) {
+    TORCH_CHECK(x.dim() >= 1, "rms_norm_grouped: x 至少 1 维");
+    TORCH_CHECK(group_size > 0, "rms_norm_grouped: group_size 必须为正");
+    const int64_t D = x.size(-1);
+    TORCH_CHECK(D % group_size == 0, "rms_norm_grouped: 最后一维 ", D,
+                " 不能被 group_size ", group_size, " 整除");
+    const int64_t G = D / group_size;
+
+    auto xf = to_f32(x);
+    auto orig_sizes = xf.sizes().vec();
+    auto grouped_sizes = orig_sizes;
+    const size_t nd = grouped_sizes.size();
+    grouped_sizes[nd - 1] = G;
+    grouped_sizes.push_back(group_size);
+    auto xg = xf.reshape(grouped_sizes);
+    auto ms = (xg * xg).mean(-1, /*keepdim=*/true);
+    auto yg = xg * torch::rsqrt(ms + eps);
+
+    auto wf = to_f32(weight);
+    if (wf.numel() == D) {
+        // 广播到 [..., G, group_size]：前导维全为 1
+        std::vector<int64_t> wshape(grouped_sizes.size(), 1);
+        wshape[wshape.size() - 2] = G;
+        wshape[wshape.size() - 1] = group_size;
+        yg = yg * wf.reshape(wshape);
+    } else if (wf.numel() == group_size) {
+        yg = yg * wf.reshape({group_size});
+    } else {
+        TORCH_CHECK(false, "rms_norm_grouped: weight 元素数 ", wf.numel(),
+                    " 既不是 ", D, " 也不是 ", group_size);
+    }
+    return cast_back(yg.reshape(orig_sizes), x);
+}
+
+// ===========================================================================
+// 3. 门控 RMSNorm
+// ===========================================================================
+torch::Tensor rms_norm_gated(const torch::Tensor& x, const torch::Tensor& z,
+                             const torch::Tensor& weight, double eps) {
+    TORCH_CHECK(x.sizes() == z.sizes(), "rms_norm_gated: x 与 z 形状不一致");
+    auto y = to_f32(rms_norm(x, weight, eps)) * silu_act(to_f32(z));
+    return cast_back(y, x);
+}
+
+// ===========================================================================
+// 4. 超连接
+// ===========================================================================
+HyperConnectionResult hyper_connection(const torch::Tensor& h,
+                                       const torch::Tensor& hc_norm_w,
+                                       const torch::Tensor& down_w,
+                                       const torch::Tensor& up_w,
+                                       const torch::Tensor& inject_w,
+                                       int64_t hc_count, int64_t hidden, int64_t lowrank,
+                                       double eps) {
+    TORCH_CHECK(hc_count > 0 && hidden > 0 && lowrank > 0, "hyper_connection: 维度必须为正");
+    TORCH_CHECK(h.dim() >= 1 && h.size(-1) == hc_count * hidden,
+                "hyper_connection: h 最后一维应为 hc_count*hidden = ", hc_count * hidden);
+    TORCH_CHECK(down_w.dim() == 2 && down_w.size(0) == lowrank &&
+                    down_w.size(1) == hc_count * hidden,
+                "hyper_connection: down_w 应为 [lowrank, hc*hidden]");
+    TORCH_CHECK(up_w.dim() == 2 && up_w.size(0) == hc_count * hidden &&
+                    up_w.size(1) == lowrank,
+                "hyper_connection: up_w 应为 [hc*hidden, lowrank]");
+    TORCH_CHECK(inject_w.dim() == 2 && inject_w.size(0) == hc_count &&
+                    inject_w.size(1) == hc_count * hidden,
+                "hyper_connection: inject_w 应为 [hc, hc*hidden]");
+
+    auto hf = to_f32(h);
+    auto hn = rms_norm_grouped(hf, hc_norm_w, hidden, eps);  // [..., hc*hidden]
+
+    auto down = torch::matmul(hn, to_f32(down_w).t());            // [..., lowrank]
+    auto act = silu_act(down / static_cast<double>(hc_count));        // [..., lowrank]
+    auto up = torch::matmul(act, to_f32(up_w).t());               // [..., hc*hidden]
+    auto w = torch::sigmoid(up);
+
+    auto view_sizes = h.sizes().vec();
+    view_sizes[view_sizes.size() - 1] = hc_count;
+    view_sizes.push_back(hidden);
+    auto wv = w.reshape(view_sizes);
+    auto hnv = hn.reshape(view_sizes);
+    auto mixed = (wv * hnv).mean(/*dim=*/-2);
+
+    auto inj = 2.0 * torch::sigmoid(torch::matmul(hn, to_f32(inject_w).t()) /
+                                    static_cast<double>(hc_count));
+
+    return {cast_back(mixed, h), cast_back(inj, h)};
+}
+
+// ===========================================================================
+// 5. MoE
+// ===========================================================================
+torch::Tensor moe_forward(const torch::Tensor& x,
+                          const torch::Tensor& gate_w,
+                          const torch::Tensor& gate_up_w,
+                          const torch::Tensor& down_w,
+                          const torch::Tensor& shared_gate_w,
+                          const torch::Tensor& shared_up_w,
+                          const torch::Tensor& shared_down_w,
+                          const torch::Tensor& shared_expert_gate_w,
+                          int64_t num_experts, int64_t top_k, int64_t inter, int64_t hidden,
+                          bool norm_topk_prob) {
+    TORCH_CHECK(x.dim() >= 1 && x.size(-1) == hidden, "moe_forward: x 最后一维应为 hidden");
+    TORCH_CHECK(gate_w.dim() == 2 && gate_w.size(0) == num_experts && gate_w.size(1) == hidden,
+                "moe_forward: gate_w 应为 [num_experts, hidden]");
+    TORCH_CHECK(gate_up_w.dim() == 3 && gate_up_w.size(0) == num_experts &&
+                    gate_up_w.size(1) == 2 * inter && gate_up_w.size(2) == hidden,
+                "moe_forward: gate_up_w 应为 [E, 2*inter, hidden]");
+    TORCH_CHECK(down_w.dim() == 3 && down_w.size(0) == num_experts &&
+                    down_w.size(1) == hidden && down_w.size(2) == inter,
+                "moe_forward: down_w 应为 [E, hidden, inter]");
+    TORCH_CHECK(top_k > 0 && top_k <= num_experts, "moe_forward: top_k 越界");
+
+    auto xf = to_f32(x);
+    auto x2 = xf.reshape({-1, hidden});
+    const int64_t N = x2.size(0);
+
+    // ---- router ----
+    auto logits = torch::matmul(x2, to_f32(gate_w).t());  // [N, E]
+    auto probs = torch::softmax(logits, /*dim=*/-1);
+    auto topk_res = torch::topk(probs, top_k, /*dim=*/-1);
+    auto topv = std::get<0>(topk_res);  // [N, top_k]
+    auto topi = std::get<1>(topk_res);  // [N, top_k]
+    if (norm_topk_prob) {
+        topv = topv / topv.sum(/*dim=*/-1, /*keepdim=*/true);
+    }
+
+    auto out = torch::zeros({N, hidden}, xf.options());
+
+    // ---- 逐专家 gather 计算 ----
+    auto gu_w = to_f32(gate_up_w);
+    auto dn_w = to_f32(down_w);
+    for (int64_t e = 0; e < num_experts; ++e) {
+        auto hit = (topi == e);                       // [N, top_k] bool
+        auto rows = hit.any(/*dim=*/-1).nonzero().squeeze(-1);  // [n]
+        if (rows.numel() == 0) continue;
+
+        auto h = x2.index_select(0, rows);                       // [n, hidden]
+        auto gu = torch::matmul(h, gu_w[e].t());                 // [n, 2*inter]
+        auto g = gu.narrow(1, 0, inter);
+        auto u = gu.narrow(1, inter, inter);
+        auto act = silu_act(g) * u;                                  // [n, inter]
+        auto y = torch::matmul(act, dn_w[e].t());                // [n, hidden]
+
+        // 每个 token 在该专家上的路由权重（未命中为 0）
+        auto wsel = topv.masked_fill(hit.logical_not(), 0.0).sum(/*dim=*/-1);  // [N]
+        auto wrows = wsel.index_select(0, rows).unsqueeze(-1);                 // [n, 1]
+        out.index_add_(0, rows, y * wrows);
+    }
+
+    // ---- 共享专家 ----
+    auto sg = torch::matmul(x2, to_f32(shared_gate_w).t());  // [N, inter]
+    auto su = torch::matmul(x2, to_f32(shared_up_w).t());    // [N, inter]
+    auto sact = silu_act(sg) * su;
+    auto shared = torch::matmul(sact, to_f32(shared_down_w).t());  // [N, hidden]
+
+    auto seg = to_f32(shared_expert_gate_w).reshape({hidden, 1});
+    auto sgate = torch::sigmoid(torch::matmul(x2, seg));  // [N, 1]
+    out = out + sgate * shared;
+
+    auto out_sizes = x.sizes().vec();
+    out_sizes[out_sizes.size() - 1] = hidden;
+    return cast_back(out.reshape(out_sizes), x);
+}
+
+// ===========================================================================
+// 6. Gated DeltaNet 逐 token 递推
+// ===========================================================================
+DeltaNetResult gated_deltanet_recurrent(const torch::Tensor& q,
+                                        const torch::Tensor& k,
+                                        const torch::Tensor& v,
+                                        const torch::Tensor& g,
+                                        const torch::Tensor& beta,
+                                        const torch::Tensor& state,
+                                        double eps) {
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
+                "gated_deltanet_recurrent: q/k/v 必须是 4 维");
+    const int64_t B = q.size(0), T = q.size(1), Hq = q.size(2), Dk = q.size(3);
+    const int64_t Hk = k.size(2);
+    const int64_t Hv = v.size(2), Dv = v.size(3);
+    TORCH_CHECK(Hk == Hq, "gated_deltanet_recurrent: k 头数应与 q 相同");
+    TORCH_CHECK(k.size(3) == Dk, "gated_deltanet_recurrent: k 的 head_dim 应与 q 相同");
+    TORCH_CHECK(Hv % Hq == 0, "gated_deltanet_recurrent: Hv 必须是 Hq 的整数倍");
+    TORCH_CHECK(g.dim() == 3 && g.size(0) == B && g.size(1) == T && g.size(2) == Hv,
+                "gated_deltanet_recurrent: g 应为 [B,T,Hv]");
+    TORCH_CHECK(beta.sizes() == g.sizes(), "gated_deltanet_recurrent: beta 应为 [B,T,Hv]");
+    TORCH_CHECK(state.dim() == 4 && state.size(0) == B && state.size(1) == Hv &&
+                    state.size(2) == Dk && state.size(3) == Dv,
+                "gated_deltanet_recurrent: state 应为 [B,Hv,Dk,Dv]");
+
+    const int64_t rep = Hv / Hq;
+
+    auto l2norm = [eps](const torch::Tensor& t) {
+        auto n = (t * t).sum(/*dim=*/-1, /*keepdim=*/true);
+        return t * torch::rsqrt(n + eps);
+    };
+
+    auto qf = l2norm(to_f32(q));
+    auto kf = l2norm(to_f32(k));
+    if (rep > 1) {
+        qf = qf.repeat_interleave(rep, /*dim=*/2);
+        kf = kf.repeat_interleave(rep, /*dim=*/2);
+    }
+    auto vf = to_f32(v);
+    auto gf = to_f32(g);
+    auto bf = to_f32(beta);
+
+    auto S = to_f32(state).clone();  // [B, Hv, Dk, Dv]
+    auto o = torch::zeros({B, T, Hv, Dv}, qf.options());
+
+    for (int64_t b = 0; b < B; ++b) {
+        auto Sb = S.select(0, b).clone();  // [Hv, Dk, Dv]
+        for (int64_t t = 0; t < T; ++t) {
+            auto gt = gf.select(0, b).select(0, t);  // [Hv]
+            auto bt = bf.select(0, b).select(0, t);  // [Hv]
+            auto kt = kf.select(0, b).select(0, t);  // [Hv, Dk]
+            auto vt = vf.select(0, b).select(0, t);  // [Hv, Dv]
+            auto qt = qf.select(0, b).select(0, t);  // [Hv, Dk]
+
+            // 衰减
+            Sb = Sb * gt.exp().view({Hv, 1, 1});
+            // pred = S^T k_t  -> [Hv, Dv]
+            auto pred = torch::bmm(Sb.transpose(1, 2), kt.unsqueeze(-1)).squeeze(-1);
+            auto delta = vt - pred;  // [Hv, Dv]
+            // S += beta * k ⊗ delta
+            Sb = Sb + bt.view({Hv, 1, 1}) * kt.unsqueeze(-1) * delta.unsqueeze(1);
+            // o_t = S^T q_t
+            auto ot = torch::bmm(Sb.transpose(1, 2), qt.unsqueeze(-1)).squeeze(-1);
+            o.select(0, b).select(0, t).copy_(ot);
+        }
+        S.select(0, b).copy_(Sb);
+    }
+
+    return {cast_back(o, q), S};
+}
+
+// ===========================================================================
+// 7. PLE / Engram
+// ===========================================================================
+std::vector<int64_t> ple_head_vocab_sizes(const PleConfig& cfg) {
+    int64_t base = cfg.vocab_size_base;
+    if (cfg.divisible_by > 1) {
+        base = ((base + cfg.divisible_by - 1) / cfg.divisible_by) * cfg.divisible_by;
+    }
+    const int64_t H = cfg.ngram_heads();
+    std::vector<int64_t> sizes(static_cast<size_t>(H));
+    // 每头取一个略小于 base 的不同素数（步长 64，保证相邻头落在不同素数上）。
+    // TODO: 与官方 modeling 的素数表生成方式核对。
+    for (int64_t h = 0; h < H; ++h) {
+        sizes[static_cast<size_t>(h)] = prev_prime(base - h * 64);
+    }
+    return sizes;
+}
+
+std::vector<int64_t> ple_head_offsets(const PleConfig& cfg) {
+    auto sizes = ple_head_vocab_sizes(cfg);
+    std::vector<int64_t> offs(sizes.size(), 0);
+    int64_t acc = 0;
+    for (size_t h = 0; h < sizes.size(); ++h) {
+        offs[h] = acc;
+        acc += sizes[h];
+    }
+    return offs;
+}
+
+torch::Tensor ple_ngram_ids(const torch::Tensor& input_ids, const PleConfig& cfg) {
+    TORCH_CHECK(input_ids.dim() == 2, "ple_ngram_ids: input_ids 必须是 [B,T]");
+    TORCH_CHECK(cfg.ngram_size >= 2, "ple_ngram_ids: ngram_size 至少为 2");
+    auto ids = input_ids.to(torch::kLong).contiguous();
+    const int64_t B = ids.size(0), T = ids.size(1);
+    const int64_t H = cfg.ngram_heads();
+    const int64_t orders = cfg.ngram_size - 1;
+
+    auto sizes = ple_head_vocab_sizes(cfg);
+    auto offs = ple_head_offsets(cfg);
+
+    // 每阶位置的乘子（同一阶内所有头共享，头之间靠不同素数区分）。
+    std::vector<uint64_t> mult(static_cast<size_t>(cfg.ngram_size));
+    for (int64_t i = 0; i < cfg.ngram_size; ++i) {
+        mult[static_cast<size_t>(i)] =
+            splitmix64(static_cast<uint64_t>(cfg.seed) + static_cast<uint64_t>(i)) | 1ULL;
+    }
+
+    auto out = torch::zeros({B, T, H}, torch::TensorOptions().dtype(torch::kLong));
+    auto idsp = ids.accessor<int64_t, 2>();
+    auto outp = out.accessor<int64_t, 3>();
+
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t o = 0; o < orders; ++o) {
+                const int64_t n = o + 2;  // n-gram 阶数：2, 3, ...
+                uint64_t mixed = 0;
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t pos = t - (n - 1 - i);
+                    // 序列左边界不足一个 n-gram 时用 0 填充。
+                    // TODO: 与官方实现的 padding 约定核对。
+                    const uint64_t tok =
+                        (pos >= 0) ? static_cast<uint64_t>(idsp[b][pos]) : 0ULL;
+                    mixed ^= tok * mult[static_cast<size_t>(i)];
+                }
+                for (int64_t j = 0; j < cfg.heads_per_ngram; ++j) {
+                    const int64_t h = o * cfg.heads_per_ngram + j;
+                    const uint64_t p = static_cast<uint64_t>(sizes[static_cast<size_t>(h)]);
+                    outp[b][t][h] =
+                        static_cast<int64_t>(mixed % p) + offs[static_cast<size_t>(h)];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+torch::Tensor ple_embedding_gather(const torch::Tensor& ids,
+                                   const std::vector<torch::Tensor>& shards,
+                                   int64_t rows_per_shard) {
+    TORCH_CHECK(!shards.empty(), "ple_embedding_gather: shards 不能为空");
+    TORCH_CHECK(rows_per_shard > 0, "ple_embedding_gather: rows_per_shard 必须为正");
+    TORCH_CHECK(ids.dim() >= 1, "ple_embedding_gather: ids 至少 1 维");
+
+    const int64_t H = ids.size(-1);
+    const int64_t D = shards[0].size(-1);
+    auto idl = ids.to(torch::kLong).contiguous();
+    auto flat = idl.reshape({-1});  // [N*H]
+    const int64_t N = flat.numel();
+
+    auto out = torch::zeros({N, D}, shards[0].options());
+    auto shard_idx = torch::floor_divide(flat, rows_per_shard);
+    auto row_idx = torch::remainder(flat, rows_per_shard);
+
+    for (size_t s = 0; s < shards.size(); ++s) {
+        auto sel = (shard_idx == static_cast<int64_t>(s)).nonzero().squeeze(-1);
+        if (sel.numel() == 0) continue;
+        auto rows = row_idx.index_select(0, sel);
+        auto gathered = shards[s].index_select(0, rows);
+        out.index_copy_(0, sel, gathered);
+    }
+
+    auto out_sizes = ids.sizes().vec();
+    out_sizes[out_sizes.size() - 1] = H * D;
+    return out.reshape(out_sizes);
+}
+
+torch::Tensor ple_forward(const torch::Tensor& input_ids,
+                          const std::vector<torch::Tensor>& shards,
+                          const torch::Tensor& key_proj_w,
+                          const torch::Tensor& value_proj_w,
+                          const torch::Tensor& norm_key_w,
+                          const torch::Tensor& norm_query_w,
+                          const torch::Tensor& h,
+                          const PleConfig& cfg,
+                          int64_t rows_per_shard,
+                          double eps) {
+    TORCH_CHECK(input_ids.dim() == 2, "ple_forward: input_ids 必须是 [B,T]");
+    const int64_t B = input_ids.size(0), T = input_ids.size(1);
+    const int64_t hidden = value_proj_w.size(0);
+    TORCH_CHECK(h.dim() == 3 && h.size(0) == B && h.size(1) == T,
+                "ple_forward: h 应为 [B,T,hc*hidden]");
+    const int64_t hc = h.size(-1) / hidden;
+    TORCH_CHECK(hc * hidden == h.size(-1), "ple_forward: h 最后一维应为 hc*hidden");
+
+    auto ids = ple_ngram_ids(input_ids, cfg);                        // [B,T,ngram_heads]
+    auto emb = to_f32(ple_embedding_gather(ids, shards, rows_per_shard));  // [B,T,2048]
+
+    auto key = rms_norm(torch::matmul(emb, to_f32(key_proj_w).t()), norm_key_w, eps);
+    auto value = torch::matmul(emb, to_f32(value_proj_w).t());       // [B,T,hidden]
+    auto nq = rms_norm_grouped(h, norm_query_w, hidden, eps);        // [B,T,hc*hidden]
+
+    auto keyv = key.reshape({B, T, hc, hidden});
+    auto nqv = to_f32(nq).reshape({B, T, hc, hidden});
+    auto gate = (keyv * nqv).sum(/*dim=*/-1) / std::sqrt(static_cast<double>(hidden));
+    auto gated = torch::sigmoid(gate).unsqueeze(-1) * value.unsqueeze(-2);  // [B,T,hc,hidden]
+
+    // TODO(ple): out = gated + short_conv(norm_conv(gated))
+    //   norm_conv: RMSNorm(hidden) 后接 depthwise conv，kernel=4, dilation=3, 带因果左填充。
+    //   当前只返回门控后的主项，conv 分支待实现。
+    return cast_back(gated.reshape({B, T, hc * hidden}), h);
+}
+
+// ===========================================================================
+// 8. QSA 稀疏注意力
+// ===========================================================================
+torch::Tensor qsa_attention(const torch::Tensor& q,
+                            const torch::Tensor& k,
+                            const torch::Tensor& v,
+                            const torch::Tensor& topk_indices,
+                            double scale) {
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
+                "qsa_attention: q/k/v 必须是 4 维");
+    const int64_t B = q.size(0), Hq = q.size(1), T = q.size(2), D = q.size(3);
+    const int64_t Hk = k.size(1);
+    TORCH_CHECK(Hq % Hk == 0, "qsa_attention: Hq 必须是 Hk 的整数倍");
+    TORCH_CHECK(k.size(2) == T && v.size(2) == T, "qsa_attention: k/v 的 T 应与 q 一致");
+    TORCH_CHECK(k.size(3) == D && v.size(3) == D, "qsa_attention: head_dim 应一致");
+    const int64_t rep = Hq / Hk;
+
+    auto qf = to_f32(q);
+    auto kf = to_f32(k);
+    auto vf = to_f32(v);
+    if (rep > 1) {
+        kf = kf.repeat_interleave(rep, /*dim=*/1);
+        vf = vf.repeat_interleave(rep, /*dim=*/1);
+    }
+
+    auto scores = torch::matmul(qf, kf.transpose(-1, -2)) * scale;  // [B,Hq,T,T]
+
+    // 因果 mask
+    auto causal = torch::tril(torch::ones({T, T}, qf.options())) > 0;  // [T,T] bool
+    auto mask = causal.unsqueeze(0).expand({B, T, T}).clone();        // [B,T,T] bool
+
+    // topk mask（-1 视为无效）；允许集合 = 因果 ∩ topk
+    if (topk_indices.defined() && topk_indices.numel() > 0) {
+        TORCH_CHECK(topk_indices.dim() == 3 && topk_indices.size(0) == B &&
+                        topk_indices.size(1) == T,
+                    "qsa_attention: topk_indices 应为 [B,T,K]");
+        auto idx = topk_indices.to(torch::kLong);
+        auto valid = idx >= 0;
+        auto safe = idx.clamp_min(0);
+        auto m = torch::zeros({B, T, T}, qf.options());
+        m.scatter_(2, safe, valid.to(qf.dtype()));
+        mask = mask & (m > 0);
+
+        // 兜底：若某行被完全 mask 掉（topk 全在因果之外），至少保留对角线。
+        auto empty_row = mask.any(/*dim=*/-1, /*keepdim=*/true).logical_not();  // [B,T,1]
+        auto diag = torch::eye(T, torch::kBool).unsqueeze(0).expand({B, T, T});
+        mask = mask | (diag & empty_row);
+    }
+
+    auto masked = scores.masked_fill(mask.unsqueeze(1).logical_not(),
+                                     -std::numeric_limits<double>::infinity());
+    auto attn = torch::softmax(masked, /*dim=*/-1);
+    auto o = torch::matmul(attn, vf);  // [B,Hq,T,D]
+    return cast_back(o, q);
+}
+
+}  // namespace qwen4::ops
