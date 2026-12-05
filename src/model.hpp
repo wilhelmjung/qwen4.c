@@ -89,6 +89,12 @@ public:
     std::vector<float> forward_prefill(const std::vector<int64_t>& tokens, DecodeState& state);
     // decode：处理单个 token（需先 prefill），返回 logits [vocab]。
     std::vector<float> forward_step(int64_t token, DecodeState& state);
+    // 批处理 decode：对 B 个序列各处理 1 个 token，返回 B 组 logits [vocab]。
+    // tokens.size() 必须等于 states.size()。实现应把 B 个序列合并成一次前向
+    // （batch 维 GDN 递推 + 带 mask 的 KV 注意力 + N=B 的 MoE），而不是逐序列循环。
+    // 只返回 argmax 结果的版本，避免每步把 B×vocab 的 fp32 logits 拷回主机。
+    std::vector<int64_t> forward_step_batch_argmax(const std::vector<int64_t>& tokens,
+                                                   std::vector<DecodeState>& states);
 
 private:
     struct Impl;

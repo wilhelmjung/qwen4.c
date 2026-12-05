@@ -17,6 +17,10 @@ inline torch::Tensor cast_back(const torch::Tensor& y, const torch::Tensor& like
 
 inline torch::Tensor silu_act(const torch::Tensor& x) { return x * torch::sigmoid(x); }
 
+// N（token 数）不超过该值时 MoE 走 decode 快路径：只 gather N*top_k 个专家做 bmm，
+// 避免 256 次 nonzero 同步和整张专家表的 dtype 转换。批处理 decode（B<=64）也走这里。
+inline constexpr int64_t kMoeFastPathMaxTokens = 64;
+
 // splitmix64：PLE n-gram 哈希的乘子来源。
 inline uint64_t splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -187,29 +191,6 @@ torch::Tensor moe_forward(const torch::Tensor& x,
         topv = topv / topv.sum(/*dim=*/-1, /*keepdim=*/true);
     }
 
-    auto out = torch::zeros({N, hidden}, xf.options());
-
-    // ---- 逐专家 gather 计算 ----
-    auto gu_w = to_f32(gate_up_w);
-    auto dn_w = to_f32(down_w);
-    for (int64_t e = 0; e < num_experts; ++e) {
-        auto hit = (topi == e);                       // [N, top_k] bool
-        auto rows = hit.any(/*dim=*/-1).nonzero().squeeze(-1);  // [n]
-        if (rows.numel() == 0) continue;
-
-        auto h = x2.index_select(0, rows);                       // [n, hidden]
-        auto gu = torch::matmul(h, gu_w[e].t());                 // [n, 2*inter]
-        auto g = gu.narrow(1, 0, inter);
-        auto u = gu.narrow(1, inter, inter);
-        auto act = silu_act(g) * u;                                  // [n, inter]
-        auto y = torch::matmul(act, dn_w[e].t());                // [n, hidden]
-
-        // 每个 token 在该专家上的路由权重（未命中为 0）
-        auto wsel = topv.masked_fill(hit.logical_not(), 0.0).sum(/*dim=*/-1);  // [N]
-        auto wrows = wsel.index_select(0, rows).unsqueeze(-1);                 // [n, 1]
-        out.index_add_(0, rows, y * wrows);
-    }
-
     // ---- 共享专家 ----
     auto sg = torch::matmul(x2, to_f32(shared_gate_w).t());  // [N, inter]
     auto su = torch::matmul(x2, to_f32(shared_up_w).t());    // [N, inter]
@@ -218,7 +199,59 @@ torch::Tensor moe_forward(const torch::Tensor& x,
 
     auto seg = to_f32(shared_expert_gate_w).reshape({hidden, 1});
     auto sgate = torch::sigmoid(torch::matmul(x2, seg));  // [N, 1]
-    out = out + sgate * shared;
+
+    torch::Tensor routed;
+    if (N <= kMoeFastPathMaxTokens) {
+        // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步，
+        // 不把整张 [E, 2*inter, hidden] 表转 fp32。专家权重保持 bf16 直接 bmm，
+        // 累加在 tensor core 内部以 fp32 进行。
+        const int64_t K = N * top_k;
+        auto idx = topi.reshape({K}).to(torch::kLong);                       // [K]
+        auto gu_sel = gate_up_w.index_select(0, idx);                        // [K, 2*inter, hidden]
+        auto dn_sel = down_w.index_select(0, idx);                           // [K, hidden, inter]
+        auto h = x2.unsqueeze(1)
+                     .expand({N, top_k, hidden})
+                     .reshape({K, hidden})
+                     .to(gu_sel.scalar_type());                              // [K, hidden]
+        auto gu = torch::bmm(h.unsqueeze(1), gu_sel.transpose(1, 2)).squeeze(1);  // [K, 2*inter]
+        auto g = gu.narrow(1, 0, inter);
+        auto u = gu.narrow(1, inter, inter);
+        auto act = silu_act(g.to(torch::kFloat32)) * u.to(torch::kFloat32);
+        auto y = torch::bmm(act.to(dn_sel.scalar_type()).unsqueeze(1),
+                            dn_sel.transpose(1, 2)).squeeze(1);             // [K, hidden]
+        y = y.to(torch::kFloat32) * topv.reshape({K, 1});
+        routed = y.view({N, top_k, hidden}).sum(/*dim=*/1);                 // [N, hidden]
+    } else {
+        // prefill 分组路径：一次 bincount 同步得到各专家的 token 数，按专家排序后
+        // 对连续切片做 GEMM，避免 256 次 nonzero GPU 同步。
+        auto out_acc = torch::zeros({N, hidden}, xf.options());
+        auto flat = topi.reshape({-1}).to(torch::kLong);                       // [N*top_k]
+        auto counts = torch::bincount(flat, /*weights=*/{}, /*minlength=*/num_experts)
+                            .to(torch::kCPU);                                 // [E]
+        const int64_t* cnt = counts.data_ptr<int64_t>();
+        auto order = torch::argsort(flat, /*stable=*/true);                    // [N*top_k]
+        auto tok = order.div(top_k, "trunc");                                   // 所属 token
+        auto w_all = topv.reshape({-1}).index_select(0, order);                // [N*top_k]
+        auto h_all = x2.index_select(0, tok);                                   // [N*top_k, hidden]
+        int64_t off = 0;
+        for (int64_t e = 0; e < num_experts; ++e) {
+            const int64_t n = cnt[e];
+            if (n == 0) continue;
+            auto h = h_all.narrow(0, off, n);                                   // [n, hidden]
+            auto gu_e = to_f32(gate_up_w[e]);
+            auto gu = torch::matmul(h, gu_e.t());                              // [n, 2*inter]
+            auto g = gu.narrow(1, 0, inter);
+            auto u = gu.narrow(1, inter, inter);
+            auto act = silu_act(g) * u;
+            auto y = torch::matmul(act, to_f32(down_w[e]).t());                // [n, hidden]
+            auto w = w_all.narrow(0, off, n).unsqueeze(-1);                    // [n, 1]
+            out_acc.index_add_(0, tok.narrow(0, off, n), y * w);
+            off += n;
+        }
+        routed = out_acc;
+    }
+
+    auto out = routed + sgate * shared;
 
     auto out_sizes = x.sizes().vec();
     out_sizes[out_sizes.size() - 1] = hidden;

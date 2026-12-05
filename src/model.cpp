@@ -14,6 +14,7 @@
 #include "model.hpp"
 
 #include <torch/torch.h>
+#include <torch/csrc/autograd/profiler.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <nlohmann/json.hpp>
@@ -1405,6 +1406,13 @@ std::vector<Result> Engine::generate(const std::vector<Request>& requests) {
             dump_step("prefill", logits);
             double decode_ms = 0.0;
             int64_t decode_steps = 0;
+            // QWEN4_TRACE=FILE：用 torch profiler 抓 decode 循环的 Chrome trace，
+            // 用于定位 kernel 级热点。
+            const char* trace_path = std::getenv("QWEN4_TRACE");
+            std::optional<torch::autograd::profiler::RecordProfile> trace;
+            if (trace_path != nullptr && *trace_path != '\0' && r.max_new_tokens > 1) {
+                trace.emplace(trace_path);
+            }
             for (int64_t i = 0; i < r.max_new_tokens; ++i) {
                 const int64_t next = logits.argmax(/*dim=*/-1).item<int64_t>();
                 res.tokens.push_back(next);
