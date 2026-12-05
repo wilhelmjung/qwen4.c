@@ -153,74 +153,36 @@ Tensor conv_state_from(const Tensor& x_pre, int64_t dilation, int64_t K) {
 // 序列 b 只允许 key_pos <= position_b，其余位置用 -inf 屏蔽（softmax 结果与
 // 只对该序列的有效前 pos+1 列做 softmax 完全一致）；实际只算最长的 kv_len 列。
 // GQA 用 view 广播而不是物化 repeat 后的 K/V。fp32 计算，输出转回 q 的 dtype。
+// decode 注意力：q [B,Hq,1,D] 对 KV cache 前 kv_len 个 key，SDPA bf16（GQA 由 kernel 处理）。
 Tensor qsa_attention_decode(const Tensor& q, const Tensor& kc, const Tensor& vc,
                             const Tensor& positions, int64_t kv_len, double scale) {
     const int64_t B = q.size(0), Hq = q.size(1), D = q.size(3);
     const int64_t Hk = kc.size(1);
     TORCH_CHECK(Hq % Hk == 0, "qsa_attention_decode: Hq 必须是 Hk 的整数倍");
     TORCH_CHECK(kv_len > 0 && kv_len <= kc.size(2), "qsa_attention_decode: kv_len 越界");
-    const int64_t rep = Hq / Hk;
-    auto qf = q.to(torch::kFloat32);                              // [B, Hq, 1, D]
+    auto k = kc.narrow(2, 0, kv_len);  // [B, Hk, L, D]
+    auto v = vc.narrow(2, 0, kv_len);
     if (B == 1) {
-        // 单序列：沿用历史实现的操作序列（物化 repeat 后的 K/V，以转置视图进 GEMM），
-        // 保证 forward_step 的数值与改造前逐位一致；B>1 才走下面的 GQA 广播路径。
-        auto kf = kc.narrow(2, 0, kv_len).to(torch::kFloat32);
-        auto vf = vc.narrow(2, 0, kv_len).to(torch::kFloat32);
-        if (rep > 1) {
-            kf = kf.repeat_interleave(rep, /*dim=*/1);
-            vf = vf.repeat_interleave(rep, /*dim=*/1);
-        }
-        auto scores = torch::matmul(qf, kf.transpose(-1, -2)) * scale;
-        auto attn = torch::softmax(scores, /*dim=*/-1);
-        return torch::matmul(attn, vf).to(q.scalar_type());
+        // 单序列：所有已写入的 key 都可见，无需 mask，走 flash kernel。
+        return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/false, scale,
+                                                   Hq != Hk);
     }
-    auto kf = kc.narrow(2, 0, kv_len).to(torch::kFloat32);        // [B, Hk, L, D]
-    auto vf = vc.narrow(2, 0, kv_len).to(torch::kFloat32);
-
-    // [B, Hk, rep, 1, D] @ [B, Hk, 1, D, L] -> [B, Hk, rep, 1, L]
-    auto scores = torch::matmul(qf.reshape({B, Hk, rep, 1, D}),
-                                kf.unsqueeze(2).transpose(-1, -2)) *
-                  scale;
-    // positions[b] 是序列 b 当前 token 的 KV 下标（已写入），可见范围是 key_pos <= position_b。
+    // positions[b] 是序列 b 当前 token 的 KV 下标（已写入），可见范围 key_pos <= position_b。
     auto cols = torch::arange(kv_len, torch::TensorOptions().dtype(torch::kLong).device(q.device()))
-                    .view({1, 1, 1, 1, kv_len});
-    auto allow = cols <= positions.reshape({B, 1, 1, 1, 1});  // [B, 1, 1, 1, L]
-    scores = scores.masked_fill(allow.logical_not(), -std::numeric_limits<double>::infinity());
-    auto attn = torch::softmax(scores, /*dim=*/-1);
-    auto o = torch::matmul(attn, vf.unsqueeze(2));  // [B, Hk, rep, 1, D]
-    return o.reshape({B, Hq, 1, D}).to(q.scalar_type());
+                    .view({1, 1, 1, kv_len});
+    auto allow = cols <= positions.reshape({B, 1, 1, 1});  // [B,1,1,L] bool
+    return torch::scaled_dot_product_attention(q, k, v, allow, 0.0, /*is_causal=*/false, scale,
+                                               Hq != Hk);
 }
 
-// 分块 query 的全因果注意力（prefill 长上下文用）。
-// 数学等价于 ops::qsa_attention 的全因果分支，但把 [B,Hq,T,T] 的分数矩阵
-// 按 query 分块，显存从 O(T^2) 降到 O(chunk*T)，避免 8K+ prefill OOM。
+// prefill 全因果注意力（长上下文用）：SDPA bf16 causal，flash kernel 内部 O(T) 显存，
+// 不再物化 [B,Hq,T,T] 分数矩阵。chunk 参数保留仅为调用签名兼容（忽略）。
 Tensor qsa_attention_chunked(const Tensor& q, const Tensor& k, const Tensor& v,
-                             double scale, int64_t chunk) {
-    const int64_t B = q.size(0), Hq = q.size(1), T = q.size(2), D = q.size(3);
-    const int64_t Hk = k.size(1);
+                             double scale, int64_t /*chunk*/) {
+    const int64_t Hq = q.size(1), Hk = k.size(1);
     TORCH_CHECK(Hq % Hk == 0, "qsa_attention_chunked: Hq 必须是 Hk 的整数倍");
-    const int64_t rep = Hq / Hk;
-    auto qf = q.to(torch::kFloat32);
-    auto kf = k.to(torch::kFloat32);
-    auto vf = v.to(torch::kFloat32);
-    if (rep > 1) {
-        kf = kf.repeat_interleave(rep, /*dim=*/1);
-        vf = vf.repeat_interleave(rep, /*dim=*/1);
-    }
-    auto o = torch::empty({B, Hq, T, D}, qf.options());
-    const auto cols = torch::arange(0, T, qf.options()).unsqueeze(0);  // [1, T]
-    for (int64_t start = 0; start < T; start += chunk) {
-        const int64_t C = std::min(chunk, T - start);
-        auto qc = qf.narrow(2, start, C);  // [B, Hq, C, D]
-        auto scores = torch::matmul(qc, kf.transpose(-1, -2)) * scale;  // [B, Hq, C, T]
-        auto rows = torch::arange(start, start + C, qf.options()).unsqueeze(1);  // [C, 1]
-        auto causal = cols <= rows;  // [C, T] bool
-        scores = scores.masked_fill(causal.logical_not().unsqueeze(0).unsqueeze(0),
-                                    -std::numeric_limits<double>::infinity());
-        auto attn = torch::softmax(scores, /*dim=*/-1);
-        o.narrow(2, start, C).copy_(torch::matmul(attn, vf));
-    }
-    return o.to(q.scalar_type());
+    return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/true, scale,
+                                               Hq != Hk);
 }
 
 // 部分 RoPE（rotary_dim 维），q: [B, Hq, T, D]，k: [B, Hk, T, D]。
@@ -1121,11 +1083,7 @@ struct Engine::Impl {
             kc.narrow(2, 0, T).copy_(k);
             vc.narrow(2, 0, T).copy_(v);
             const double scale = 1.0 / std::sqrt(static_cast<double>(D));
-            if (T > kQsaChunkThreshold) {
-                o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
-            } else {
-                o = ops::qsa_attention(q, k, v, Tensor(), scale);
-            }
+            o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
         }
         o = o * torch::sigmoid(gate.transpose(1, 2));
         o = o.transpose(1, 2).reshape({B, T, Hq * D});

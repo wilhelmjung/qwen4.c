@@ -33,6 +33,7 @@ void usage() {
         "  --inspect              load and validate weight index, print summary\n"
         "  --load                 actually load weights (prints load stats)\n"
         "  --tokens IDS           comma-separated prompt token ids\n"
+        "  --tokens-file FILE     prompt token ids: JSON array, or whitespace/comma separated\n"
         "  --max-new-tokens N     generation length (default 32; 0 = forward only)\n"
         "  --logits-out FILE      write last-position logits (float32); .npy or raw\n"
         "  --ignore-eos           do not stop at eos token\n"
@@ -106,11 +107,34 @@ bool ends_with(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// 读取 token id 文件：JSON 数组（可含多行/嵌套 input_ids），或空白/逗号分隔的整数。
+std::vector<int64_t> read_ids_file(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "cannot open " << path << "\n";
+        std::exit(2);
+    }
+    std::vector<int64_t> out;
+    std::string line, item;
+    while (std::getline(in, line)) {
+        for (char& c : line) {
+            if (c == ',' || c == '[' || c == ']' || c == '"' || c == ':') c = ' ';
+        }
+        std::stringstream ss(line);
+        while (ss >> item) {
+            bool numeric = !item.empty() && item.find_first_not_of("-0123456789") == std::string::npos;
+            if (numeric) out.push_back(std::stoll(item));
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir;
     std::string tokens;
+    std::string tokens_file;
     std::string logits_out;
     int64_t max_new_tokens = 32;
     bool inspect = false;
@@ -150,6 +174,8 @@ int main(int argc, char** argv) {
             load = true;
         } else if (arg == "--tokens") {
             tokens = need("--tokens");
+        } else if (arg == "--tokens-file") {
+            tokens_file = need("--tokens-file");
         } else if (arg == "--max-new-tokens") {
             max_new_tokens = std::stoll(need("--max-new-tokens"));
         } else if (arg == "--logits-out") {
@@ -178,6 +204,10 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    if (!tokens_file.empty() && !tokens.empty()) {
+        std::cerr << "--tokens 与 --tokens-file 只能给一个\n";
+        return 2;
+    }
     if (max_new_tokens < 0) {
         std::cerr << "--max-new-tokens 不能为负\n";
         return 2;
@@ -201,14 +231,15 @@ int main(int argc, char** argv) {
             sopts.max_context = serve_max_context;
             return qwen4::run_server(engine, sopts);
         }
-        if (inspect || load || tokens.empty()) {
+        const bool has_prompt = !tokens.empty() || !tokens_file.empty();
+        if (inspect || load || !has_prompt) {
             if (load) engine.load_weights();
             std::cout << engine.describe();
-            if (tokens.empty()) return 0;
+            if (!has_prompt) return 0;
         }
 
         qwen4::Request req;
-        req.prompt = parse_ids(tokens);
+        req.prompt = tokens_file.empty() ? parse_ids(tokens) : read_ids_file(tokens_file);
         req.max_new_tokens = max_new_tokens;
         req.ignore_eos = ignore_eos;
         req.want_logits = !logits_out.empty();
