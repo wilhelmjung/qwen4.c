@@ -21,8 +21,8 @@
 //     QSA 对全容量 K/V 做 mask 注意力，argmax 在图内算、replay 后只拷回 B 个 int64。
 //     QWEN4_CUDA_GRAPH=0 关闭，回到逐算子 eager 路径（A/B 对照）。
 //   * T <= indexer_budget 时 QSA indexer 会选中全部因果 token，等价于全因果
-//     注意力，因此小 T 直接走全因果；T > indexer_budget 时走 indexer 选块 + 稀疏
-//     注意力（见 qsa_indexer.hpp；QWEN4_QSA_DENSE=1 强制全因果作对照）。
+//     注意力，因此小 T 直接走全因果；T > indexer_budget 时默认仍走全因果，
+//     QWEN4_QSA_SPARSE=1 开启 indexer 选块 + 稀疏注意力（见 qsa_indexer.hpp）。
 //   * 分块 prefill（Engine::forward_prefill_chunk）：一块 T 个 token 续接到已处理的
 //     seq_offset 个 token 之后。step=false 的路径按 seq_offset 区分：0 = 从空状态整段
 //     prefill（与原来完全相同），>0 = causal conv 用 state 里的历史左填充、GDN 以
@@ -482,15 +482,21 @@ struct Engine::Impl {
     //   QWEN4_GDN_CHUNK      chunk 大小（默认 64）
     //   QWEN4_GDN_CHUNK_MIN  分块的最小序列长度（默认 128；0 = 除 T=1 外全部走分块）
     //   QWEN4_GDN_RECURRENT=1  强制全部走递推（A/B 对照）
-    int64_t gdn_chunk = 256;  // 64K 下 64 的串行循环 launch 开销占 65%，256 省 ~25%；融合 kernel 后再调回
+    int64_t gdn_chunk = 128;  // 融合 kernel（gdn_chunk.cu）后 C=128 比 C=256 整函数快 21% 且省一半显存；C=64 不支持
     int64_t gdn_chunk_min = 128;
     bool gdn_force_recurrent = false;
 
     // QSA indexer：T > budget 时只对 indexer 选中的压缩块做注意力（见 qsa_indexer.hpp）。
-    // QWEN4_QSA_DENSE=1 强制全因果（A/B 对照）；QWEN4_QSA_DUMP_IDX=DIR 把每层选出的
-    // token 索引落盘（idx_l<layer>.i64 / .shape），用于与 reference 的索引比对。
+    // 需要显式开启：QWEN4_QSA_SPARSE=1（默认全因果）。当前基于 cuDNN + 逐 query 索引的实现
+    // 在 64K prefill 上仍慢于全因果（并集 ~1.7x 浪费、plan 开销），decode 的收益要靠
+    // CUDA Graph 才能体现；待自定义块稀疏 kernel 落地后再改默认值。
+    //   QWEN4_QSA_DENSE=1       强制全因果（优先于 QWEN4_QSA_SPARSE）
+    //   QWEN4_QSA_DUMP_IDX=DIR  把每层选出的 token 索引落盘（idx_l<layer>_<tag>.i64 / .shape）
+    //   QWEN4_QSA_DUMP_STAT=DIR 追加每行 [正分块数, 第 k 名分数, 选中块平均分]
+    //   QWEN4_QSA_SCORE_FP32=1  indexer 打分用 fp32 matmul（与 reference 相同，慢约 5 倍）
+    //   QWEN4_QSA_PROFILE=1     稀疏 prefill 注意力的分段计时
     qsa::IndexerConfig icfg;
-    bool qsa_force_dense = false;
+    bool qsa_force_dense = true;
 
     // ---- CUDA Graph（批处理 decode）----
     // 每步 decode 的 CPU 侧 launch 开销主导耗时（算子数与 B 无关），把一步前向捕获成
@@ -546,7 +552,8 @@ struct Engine::Impl {
         icfg.rope_dim = cfg.rotary_dim();
         icfg.rope_theta = cfg.rope_theta;
         icfg.eps = cfg.rms_norm_eps;
-        qsa_force_dense = std::getenv("QWEN4_QSA_DENSE") != nullptr;
+        qsa_force_dense = std::getenv("QWEN4_QSA_DENSE") != nullptr ||
+                          std::getenv("QWEN4_QSA_SPARSE") == nullptr;
         validate();
         if (const char* cs = std::getenv("QWEN4_CUDA_GRAPH_MAX_BATCH")) {
             const int64_t n = std::atoll(cs);
@@ -1302,10 +1309,14 @@ struct Engine::Impl {
             const bool sparse =
                 !qsa_force_dense && (attn_full_capacity ? kc.size(2) : kv_len) > icfg.budget;
             if (sparse) {
+                auto tq = qsa_t0();
                 const int64_t n_blocks = (attn_full_capacity ? kc.size(2) : kv_len) / icfg.compress;
                 auto sidx = qsa_indexer_select(lw, x, positions, s, li, positions.view({B}),
-                                               n_blocks, -1);
+                                               n_blocks, -1,
+                                               attn_full_capacity ? "step" : "p" + std::to_string(kv_len - 1));
+                qsa_mark("indexer", tq);
                 o = qsa::sparse_attention_decode(q, kc, vc, sidx, scale);
+                qsa_mark("attn", tq);
             } else {
                 const int64_t attn_len = attn_full_capacity ? kc.size(2) : kv_len;
                 o = qsa_attention_decode(q, kc, vc, positions, attn_len, scale,
@@ -1316,12 +1327,17 @@ struct Engine::Impl {
             kc.narrow(2, seq_offset, T).copy_(k);
             vc.narrow(2, seq_offset, T).copy_(v);
             if (!qsa_force_dense && seq_offset + T > icfg.budget) {
+                auto tq = qsa_t0();
                 auto i64 = torch::TensorOptions().dtype(torch::kLong).device(x.device());
                 auto seq_lens = torch::full({B}, seq_offset, i64);
                 auto sidx = qsa_indexer_select(lw, x, positions, s, li, seq_lens,
-                                               (seq_offset + T) / icfg.compress, seq_offset);
+                                               (seq_offset + T) / icfg.compress, seq_offset,
+                                               "p" + std::to_string(seq_offset));
+                qsa_mark("indexer", tq);
+                // 完整块数向下取整：容量不是 compress 的整数倍时，末尾不满一块的不算。
                 o = qsa::sparse_attention_prefill(q, kc, vc, sidx, scale, icfg.compress,
-                                                  (kc.size(2) + icfg.compress - 1) / icfg.compress);
+                                                  kc.size(2) / icfg.compress);
+                qsa_mark("attn", tq);
             } else if (seq_offset == 0) {
                 o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
             } else if (T == 1) {
@@ -1340,19 +1356,32 @@ struct Engine::Impl {
         return out.to(x.scalar_type());
     }
 
+    // QWEN4_PROFILE_LAYERS=1 时给 QSA 稀疏路径的子项计时（indexer / gather+attention）。
+    std::chrono::steady_clock::time_point qsa_t0() const {
+        return profile_layers() && device.is_cuda() ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+    }
+    void qsa_mark(const char* what, std::chrono::steady_clock::time_point& t) const {
+        if (!profile_layers() || !device.is_cuda()) return;
+        c10::cuda::device_synchronize();
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[profile]       qsa %s %.2f ms\n", what, ms_between(t, now));
+        t = now;
+    }
+
     // QSA indexer：对本块的 query 选出可见的 token 下标 [B, T, budget + compress - 1]
     // （-1 = 无效），同时原地更新该层的压缩块 / tail 状态。x 是注意力块的输入（与
     // reference 的 indexer 调用一致）；seq_lens 是每个序列在本块之前已处理的 token 数。
     Tensor qsa_indexer_select(const LayerWeights& lw, const Tensor& x, const Tensor& positions,
                               const StateRef& s, int64_t li, const Tensor& seq_lens,
-                              int64_t n_blocks, int64_t first_seq_len) {
+                              int64_t n_blocks, int64_t first_seq_len,
+                              const std::string& dump_tag) {
         const size_t i = static_cast<size_t>(li);
         qsa::IndexerState st{(*s.qsa_ckpt)[i], (*s.qsa_itail)[i]};
         qsa::IndexerWeights iw{lw.indexer_qk, lw.indexer_q_norm, lw.indexer_k_norm};
         auto sidx = qsa::indexer_forward(icfg, iw, x, positions, seq_lens, st, n_blocks,
-                                         first_seq_len);
-        debug_dump_i64("idx_l" + std::to_string(li) + "_p" + std::to_string(first_seq_len),
-                       sidx, "QWEN4_QSA_DUMP_IDX");
+                                         first_seq_len, /*score_chunk=*/2048, li);
+        debug_dump_i64("idx_l" + std::to_string(li) + "_" + dump_tag, sidx, "QWEN4_QSA_DUMP_IDX");
         return sidx;
     }
 
