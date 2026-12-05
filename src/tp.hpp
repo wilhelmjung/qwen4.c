@@ -23,10 +23,12 @@
 #include <torch/torch.h>
 
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +50,7 @@ using NcclComm = void*;
 
 // ncclDataType_t / ncclRedOp_t 的稳定取值（NCCL 2.x）。
 enum : int {
+    kNcclUint8 = 0,
     kNcclFloat16 = 6,
     kNcclFloat32 = 7,
     kNcclBfloat16 = 9,
@@ -77,12 +80,19 @@ public:
     }
     int comm_abort(NcclComm comm) const { return comm_abort_(comm); }
 
+    bool has_bcast() const { return bcast_ != nullptr; }
+    int bcast(void* buff, size_t count, int dtype, int root, NcclComm comm) const {
+        return bcast_(buff, count, dtype, root, comm, nullptr);
+    }
+
 private:
     using FnGetUniqueId = int (*)(NcclUniqueId*);
     using FnCommInitRank = int (*)(NcclComm*, int, NcclUniqueId, int);
     using FnAllReduce = int (*)(const void*, void*, size_t, int, int, NcclComm, void*);
     using FnAllGather = int (*)(const void*, void*, size_t, int, NcclComm, void*);
     using FnCommAbort = int (*)(NcclComm);
+    // ncclBcast(buff, count, datatype, root, comm, stream)
+    using FnBcast = int (*)(void*, size_t, int, int, NcclComm, void*);
 
     NcclApi() {
         lib_ = dlopen("libnccl.so.2", RTLD_NOW);
@@ -92,6 +102,7 @@ private:
         all_reduce_ = reinterpret_cast<FnAllReduce>(dlsym(lib_, "ncclAllReduce"));
         all_gather_ = reinterpret_cast<FnAllGather>(dlsym(lib_, "ncclAllGather"));
         comm_abort_ = reinterpret_cast<FnCommAbort>(dlsym(lib_, "ncclCommAbort"));
+        bcast_ = reinterpret_cast<FnBcast>(dlsym(lib_, "ncclBcast"));
         if (get_unique_id_ == nullptr || comm_init_rank_ == nullptr ||
             all_reduce_ == nullptr || all_gather_ == nullptr || comm_abort_ == nullptr) {
             lib_ = nullptr;
@@ -104,6 +115,7 @@ private:
     FnAllReduce all_reduce_ = nullptr;
     FnAllGather all_gather_ = nullptr;
     FnCommAbort comm_abort_ = nullptr;
+    FnBcast bcast_ = nullptr;
 };
 
 }  // namespace detail
@@ -112,6 +124,7 @@ class TpContext {
 public:
     TpContext() = default;
     ~TpContext() {
+        if (active_ == this) active_ = nullptr;
         if (comm_ != nullptr) {
             detail::NcclApi::instance().comm_abort(comm_);
             comm_ = nullptr;
@@ -124,6 +137,7 @@ public:
     // devices: 可选显式设备映射（rank -> 设备序号，CUDA_VISIBLE_DEVICES 内序号）。
     void init(int tp, torch::Device device, const std::vector<int>& devices) {
         tp_ = tp;
+        active_ = this;
         if (tp <= 1) {
             device_ = device;
             return;
@@ -177,6 +191,22 @@ public:
     int rank() const { return rank_; }
     int world() const { return world_; }
     const torch::Device& device() const { return device_; }
+
+    // 进程内最近一次 init() 的上下文（由 Engine 持有）。serve 的调度器经由它读取
+    // rank / world 并广播控制面命令，不需要 Engine 暴露内部实现。
+    static TpContext* active() { return active_; }
+
+    // 控制面 broadcast：把 root 的 buf 原样发到所有 rank，非 root 端的 buf 被
+    // resize 成 root 的长度并填入相同内容。先同步 8 字节长度，再同步内容。
+    // NCCL 后端：ncclBcast 要求缓冲区在显存里，root 先 H2D、其余 rank 收完 D2H；
+    // CPU 后端：经 TCPStore 中转。所有 rank 必须以相同顺序调用。
+    void broadcast(std::vector<uint8_t>& buf, int root = 0) const {
+        if (!enabled()) return;
+        uint64_t len = static_cast<uint64_t>(buf.size());
+        broadcast_bytes(&len, sizeof(len), root);
+        if (rank_ != root) buf.resize(static_cast<size_t>(len));
+        if (len > 0) broadcast_bytes(buf.data(), static_cast<size_t>(len), root);
+    }
 
     // 原地 all-reduce(SUM)：fp32 累加后转回原 dtype。
     void all_reduce_sum(torch::Tensor& t) const {
@@ -270,6 +300,52 @@ private:
         check(api.comm_init_rank(&comm_, world_, id, rank_), "ncclCommInitRank");
     }
 
+    void broadcast_bytes(void* data, size_t n, int root) const {
+        if (comm_ != nullptr) {
+            auto& api = detail::NcclApi::instance();
+            TORCH_CHECK(api.has_bcast(), "TP: 无法加载 ncclBcast");
+            const c10::cuda::CUDAGuard guard(device_);
+            const auto opts = torch::TensorOptions().dtype(torch::kUInt8);
+            torch::Tensor dev =
+                rank_ == root
+                    ? torch::from_blob(data, {static_cast<int64_t>(n)}, opts).to(device_)
+                    : torch::empty({static_cast<int64_t>(n)}, opts.device(device_));
+            c10::cuda::device_synchronize();
+            check(api.bcast(dev.data_ptr(), n, detail::kNcclUint8, root, comm_), "ncclBcast");
+            c10::cuda::device_synchronize();
+            if (rank_ != root) {
+                auto host = dev.to(torch::kCPU).contiguous();
+                std::memcpy(data, host.data_ptr(), n);
+            }
+            return;
+        }
+        // CPU 后端：root 写 store，其余 rank 等待后读回。TCPStore 单条消息上限
+        // 8MB，按 4MB 分块；所有 rank 的 seq_ 同步递增，key 在各 rank 上一致。
+        const size_t kChunk = 4u << 20;
+        const size_t nchunks = (n + kChunk - 1) / kChunk;
+        const std::string prefix = "qwen4/bc/" + std::to_string(seq_++);
+        uint8_t* bytes = static_cast<uint8_t*>(data);
+        if (rank_ == root) {
+            for (size_t c = 0; c < nchunks; ++c) {
+                const size_t off = c * kChunk;
+                const size_t len = std::min(kChunk, n - off);
+                store_->set(prefix + "/" + std::to_string(c),
+                            std::vector<uint8_t>(bytes + off, bytes + off + len));
+            }
+            return;
+        }
+        std::vector<std::string> keys;
+        keys.reserve(nchunks);
+        for (size_t c = 0; c < nchunks; ++c) keys.push_back(prefix + "/" + std::to_string(c));
+        store_->wait(keys, std::chrono::hours(24));
+        for (size_t c = 0; c < nchunks; ++c) {
+            const size_t off = c * kChunk;
+            auto v = store_->get(keys[c]);
+            TORCH_CHECK(v.size() == std::min(kChunk, n - off), "TP broadcast: 数据长度不一致");
+            std::memcpy(bytes + off, v.data(), v.size());
+        }
+    }
+
     // CPU 后端：各 rank 把 fp32 数据写进 store，等齐后读回求和。
     // TCPStore 单条消息上限 8MB，按 4MB 分块。
     void store_all_reduce(torch::Tensor& f) const {
@@ -360,6 +436,7 @@ private:
     c10::intrusive_ptr<c10d::TCPStore> store_;
     detail::NcclComm comm_ = nullptr;
     mutable int64_t seq_ = 0;
+    inline static TpContext* active_ = nullptr;
 };
 
 }  // namespace qwen4
