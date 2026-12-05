@@ -208,19 +208,19 @@ torch::Tensor moe_forward(const torch::Tensor& x,
         } else
 #endif
         {
-        // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步。
-        const int64_t K = N * top_k;
-        auto idx = topi.reshape({K}).to(torch::kLong);                       // [K]
-        auto gu_sel = gate_up_w.index_select(0, idx);                        // [K, 2*inter, hidden]
-        auto dn_sel = down_w.index_select(0, idx);                           // [K, hidden, inter]
-        auto h = x2.unsqueeze(1).expand({N, top_k, hidden}).reshape({K, hidden});
-        auto gu = torch::bmm(h.unsqueeze(1), gu_sel.transpose(1, 2)).squeeze(1);  // [K, 2*inter]
-        auto g = gu.narrow(1, 0, inter);
-        auto u = gu.narrow(1, inter, inter);
-        auto act = silu_act(g) * u;
-        auto y = torch::bmm(act.unsqueeze(1), dn_sel.transpose(1, 2)).squeeze(1);  // [K, hidden]
-        y = y.to(torch::kFloat32) * topv.reshape({K, 1});
-        routed = y.view({N, top_k, hidden}).sum(/*dim=*/1);                 // [N, hidden]
+            // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步。
+            const int64_t K = N * top_k;
+            auto idx = topi.reshape({K}).to(torch::kLong);                       // [K]
+            auto gu_sel = gate_up_w.index_select(0, idx);                        // [K, 2*inter, hidden]
+            auto dn_sel = down_w.index_select(0, idx);                           // [K, hidden, inter]
+            auto h = x2.unsqueeze(1).expand({N, top_k, hidden}).reshape({K, hidden});
+            auto gu = torch::bmm(h.unsqueeze(1), gu_sel.transpose(1, 2)).squeeze(1);  // [K, 2*inter]
+            auto g = gu.narrow(1, 0, inter);
+            auto u = gu.narrow(1, inter, inter);
+            auto act = silu_act(g) * u;
+            auto y = torch::bmm(act.unsqueeze(1), dn_sel.transpose(1, 2)).squeeze(1);  // [K, hidden]
+            y = y.to(torch::kFloat32) * topv.reshape({K, 1});
+            routed = y.view({N, top_k, hidden}).sum(/*dim=*/1);                 // [N, hidden]
         }
     } else {
         // prefill：优先走分组 padded batched GEMM（moe_grouped.cpp）；条件不满足（CPU、非 bf16、
