@@ -24,9 +24,10 @@ target_compile_options(qwen4 PRIVATE -Wall -Wextra)
 
 option(QWEN4_ENABLE_CUDA_KERNELS "Build custom SM80 CUDA kernels (needs nvcc)" OFF)
 if(QWEN4_ENABLE_CUDA_KERNELS)
+    # find_package(Torch) 会把 CMAKE_CUDA_ARCHITECTURES 缓存成 75；A800 是 sm80，强制覆盖。
+    set(CMAKE_CUDA_ARCHITECTURES 80 CACHE STRING "" FORCE)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_ARCHITECTURES 80)
     target_sources(qwen4 PRIVATE src/kernels/moe_decode.cu)
     target_compile_definitions(qwen4 PRIVATE QWEN4_ENABLE_CUDA_KERNELS)
 endif()
