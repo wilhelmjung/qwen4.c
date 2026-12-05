@@ -156,18 +156,27 @@ int64_t estimate_transient_bytes(const Plan& plan, int64_t N, int64_t M, int64_t
            M * hidden * bf + N * hidden * 4 + M * 64 + (int64_t{1} << 28);
 }
 
-// 设备剩余显存是否够分组路径的瞬时申请。不够时回退逐专家循环：它只需 [N*top_k, hidden] + fp32
-// 输出，峰值低约一半；在接近满载的单卡上强行分配会让 caching allocator 反复 cudaMalloc / cudaFree，
-// 实测比逐专家循环还慢数倍。cudaMemGetInfo 把 allocator 缓存但未用的块算作已占用，这里加回来。
+// 设备剩余显存是否够分组路径的瞬时申请（另留 2 GiB 余量给同层其它算子）。不够时回退逐专家循环：
+// 它只需 [N*top_k, hidden] + fp32 输出，峰值低约一半。在接近满载的单卡上强行分配，allocator 会为
+// 别处的分配失败回收缓存块，本函数的几 GB 缓冲每层重新 cudaMalloc，实测比逐专家循环还慢数倍；
+// 所以除静态估算外，还看 allocator 的“分配失败 -> 回收缓存 -> 重试”计数：自上次调用以来发生过
+// 就锁存为显存紧张，直到显存重新宽裕。cudaMemGetInfo 把 allocator 缓存但未用的块算作已占用，
+// 这里加回来。（引擎每 rank 单线程串行前向，静态量无需加锁。）
 bool memory_sufficient(const torch::Tensor& x, int64_t need) {
     const c10::cuda::CUDAGuard guard(x.device());
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return true;  // 查询失败就按够用处理
     const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(
         static_cast<c10::DeviceIndex>(x.get_device()));
-    const int64_t cached_free =
-        static_cast<int64_t>(stats.reserved_bytes[0].current - stats.allocated_bytes[0].current);
-    return static_cast<int64_t>(free_b) + cached_free >= need;
+    const int64_t avail = static_cast<int64_t>(free_b) + static_cast<int64_t>(stats.reserved_bytes[0].current -
+                                                                             stats.allocated_bytes[0].current);
+    constexpr int64_t kHeadroom = int64_t{2} << 30;
+    static int64_t last_retries = -1;
+    static bool tight = false;
+    if (last_retries >= 0 && stats.num_alloc_retries != last_retries) tight = true;
+    last_retries = stats.num_alloc_retries;
+    if (avail >= 3 * need + kHeadroom) tight = false;
+    return !tight && avail >= need + kHeadroom;
 }
 
 void warn_once(const char* what) {

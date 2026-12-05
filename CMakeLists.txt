@@ -44,7 +44,7 @@ if(BUILD_TESTING)
     add_test(NAME safetensors COMMAND test_safetensors)
 
     # 前向算子数值 sanity check（朴素参考实现对比）
-    add_executable(ops_smoke src/ops_smoke.cpp src/ops.cpp)
+    add_executable(ops_smoke src/ops_smoke.cpp src/ops.cpp src/moe_grouped.cpp)
     target_compile_features(ops_smoke PRIVATE cxx_std_20)
     target_include_directories(ops_smoke PRIVATE src)
     target_link_libraries(ops_smoke PRIVATE ${TORCH_LIBRARIES})
