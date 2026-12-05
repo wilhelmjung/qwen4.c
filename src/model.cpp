@@ -1466,4 +1466,18 @@ std::vector<float> Engine::forward_step(int64_t token, DecodeState& state) {
     return out;
 }
 
+std::vector<int64_t> Engine::forward_step_batch_argmax(const std::vector<int64_t>& tokens,
+                                                       std::vector<DecodeState>& states) {
+    // TODO(batch): 合并成一次 batch 前向。当前先逐序列循环，保证服务端可以先接上。
+    impl_->load_weights();
+    TORCH_CHECK(tokens.size() == states.size(), "forward_step_batch_argmax: size mismatch");
+    std::vector<int64_t> out;
+    out.reserve(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        auto logits = impl_->step(tokens[i], states[i]);  // [1, vocab]
+        out.push_back(logits.argmax(/*dim=*/-1).item<int64_t>());
+    }
+    return out;
+}
+
 }  // namespace qwen4
