@@ -53,6 +53,9 @@
 
 #include "graph.hpp"
 #include "ops.hpp"
+#if defined(QWEN4_ENABLE_CUDA_KERNELS)
+#include "kernels/causal_conv.cuh"
+#endif
 #include "qsa_indexer.hpp"
 #include "tp.hpp"
 
@@ -128,6 +131,13 @@ Tensor linear_fwd_out(const Tensor& x, const Tensor& w) {
 //   x: [B, T, C]，w: [C, 1, K]
 // 与 reference 的 causal_conv1d_fn 一致：左填充 (K-1)*dilation，取前 T 个输出。
 Tensor causal_conv1d(const Tensor& x, const Tensor& w, int64_t dilation, bool silu) {
+#if defined(QWEN4_ENABLE_CUDA_KERNELS)
+    // 自定义 sm80 depthwise conv kernel：一次 pass、bf16 读、fp32 累加，省掉 fp32 转换与 unfold。
+    if (qwen4::kernels::causal_conv_cuda_ok(x, w, dilation) &&
+        std::getenv("QWEN4_NO_CONV_KERNEL") == nullptr) {
+        return qwen4::kernels::causal_conv1d_cuda(x, w, Tensor(), dilation, silu);
+    }
+#endif
     const int64_t K = w.size(2);
     const int64_t pad = (K - 1) * dilation;
     const int64_t C = x.size(-1);
@@ -153,6 +163,20 @@ Tensor causal_conv1d_cont(const Tensor& x, Tensor& conv_state, const Tensor& w,
     TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == span &&
                     conv_state.size(2) == x.size(2),
                 "causal_conv1d_cont: conv_state 应为 [B, ", span, ", ", x.size(2), "]");
+#if defined(QWEN4_ENABLE_CUDA_KERNELS)
+    if (qwen4::kernels::causal_conv_cuda_ok(x, w, dilation) && conv_state.is_contiguous() &&
+        std::getenv("QWEN4_NO_CONV_KERNEL") == nullptr) {
+        auto y = qwen4::kernels::causal_conv1d_cuda(x, w, conv_state, dilation, silu);
+        // 原地写回 conv_state（可能是 BatchState 某一行的视图）：新历史 = (state‖x) 的最后 span 个 token。
+        if (T >= span) {
+            conv_state.copy_(x.narrow(1, T - span, span));
+        } else {
+            auto tail = torch::cat({conv_state, x}, /*dim=*/1).narrow(1, T, span);
+            conv_state.copy_(tail);
+        }
+        return y;
+    }
+#endif
     auto window = torch::cat({conv_state, x}, /*dim=*/1);  // [B, span+T, C]
     auto y = causal_conv1d(window, w, dilation, silu);     // [B, span+T, C]
     // 原地写回：conv_state 可能是 BatchState 某一行的视图，替换句柄会让绑定失效。

@@ -32,11 +32,16 @@ if(QWEN4_ENABLE_CUDA_KERNELS)
     set(CMAKE_CUDA_ARCHITECTURES 80 CACHE STRING "" FORCE)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
-    target_sources(qwen4 PRIVATE src/kernels/moe_decode.cu)
+    target_sources(qwen4 PRIVATE src/kernels/moe_decode.cu src/kernels/gdn_chunk.cu src/kernels/causal_conv.cu)
     # GDN 跨 chunk 递推 kernel（src/kernels/gdn_chunk.cu）：ops.cpp 在 QWEN4_ENABLE_GDN_CHUNK_KERNEL 下启用钩子。
     target_sources(qwen4 PRIVATE src/kernels/gdn_chunk.cu)
+    # QSA 块稀疏 prefill 注意力 kernel（src/kernels/qsa_sparse.cu）：qsa_indexer.cpp 在
+    # QWEN4_ENABLE_CUDA_KERNELS 下优先走它，不支持时回退 cuDNN gather 路径。
+    target_sources(qwen4 PRIVATE src/kernels/qsa_sparse.cu)
+    # GDN 分块 prefill 前置段 kernel（src/kernels/gdn_preloop.cu）：QWEN4_ENABLE_GDN_PRELOOP_KERNEL 下启用。
+    target_sources(qwen4 PRIVATE src/kernels/gdn_preloop.cu)
     target_compile_definitions(qwen4 PRIVATE QWEN4_ENABLE_CUDA_KERNELS QWEN4_ENABLE_MOE_DECODE_KERNEL
-        QWEN4_ENABLE_GDN_CHUNK_KERNEL)
+        QWEN4_ENABLE_GDN_CHUNK_KERNEL QWEN4_ENABLE_GDN_PRELOOP_KERNEL)
 endif()
 # MoE 分组 prefill（padded batched bf16 GEMM），纯 LibTorch。
 target_sources(qwen4 PRIVATE src/moe_grouped.cpp)
@@ -61,12 +66,12 @@ if(BUILD_TESTING)
     # ops.cpp 链接 kernels/ 下的 .cu，所以只在 CUDA kernel 目标开启时构建。
     if(QWEN4_ENABLE_CUDA_KERNELS)
         add_executable(gdn_perf_test tests/gdn_perf_test.cpp src/ops.cpp src/moe_grouped.cpp src/config.cpp
-            src/safetensors.cpp src/kernels/gdn_chunk.cu)
+            src/safetensors.cpp src/kernels/gdn_chunk.cu src/kernels/gdn_preloop.cu)
         target_compile_features(gdn_perf_test PRIVATE cxx_std_20)
         target_include_directories(gdn_perf_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
         target_link_libraries(gdn_perf_test PRIVATE ${TORCH_LIBRARIES})
         target_compile_definitions(gdn_perf_test PRIVATE QWEN4_ENABLE_CUDA_KERNELS
-            QWEN4_ENABLE_GDN_CHUNK_KERNEL)
+            QWEN4_ENABLE_GDN_CHUNK_KERNEL QWEN4_ENABLE_GDN_PRELOOP_KERNEL)
         add_test(NAME gdn_perf COMMAND gdn_perf_test correct quick)
     endif()
 
@@ -93,4 +98,16 @@ if(QWEN4_ENABLE_CUDA_KERNELS)
         target_link_libraries(${QWEN4_TEST_IN} PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
         target_compile_definitions(${QWEN4_TEST_IN} PRIVATE QWEN4_ENABLE_CUDA_KERNELS QWEN4_ENABLE_MOE_DECODE_KERNEL)
     endforeach()
+
+    # QSA 块稀疏 prefill kernel：与「gather 后 SDPA」参考的数值对比 + 单函数性能（tests/qsa_sparse_test.cpp）。
+    # 需要 GPU，不进 ctest。qsa_indexer.cpp 也链进来，覆盖 sparse_attention_prefill → kernel 的集成路径。
+    if(BUILD_TESTING)
+        add_executable(qsa_sparse_test tests/qsa_sparse_test.cpp src/kernels/qsa_sparse.cu
+            src/qsa_indexer.cpp src/ops.cpp src/moe_grouped.cpp)
+        target_compile_features(qsa_sparse_test PRIVATE cxx_std_20)
+        target_include_directories(qsa_sparse_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
+        target_link_libraries(qsa_sparse_test PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
+        target_compile_definitions(qsa_sparse_test PRIVATE QWEN4_ENABLE_CUDA_KERNELS)
+        target_compile_options(qsa_sparse_test PRIVATE -Wall -Wextra)
+    endif()
 endif()
