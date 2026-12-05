@@ -28,6 +28,8 @@ void usage() {
         "  --serve                run the resident OpenAI-compatible HTTP server\n"
         "  --port N               server port (default 30008)\n"
         "  --host ADDR            server bind address (default 0.0.0.0)\n"
+        "  --max-batch N          max concurrent decode sequences (default 16)\n"
+        "  --max-context N        max prompt+output tokens per request (default 131072)\n"
         "  --inspect              load and validate weight index, print summary\n"
         "  --load                 actually load weights (prints load stats)\n"
         "  --tokens IDS           comma-separated prompt token ids\n"
@@ -117,6 +119,8 @@ int main(int argc, char** argv) {
     bool serve = false;
     int serve_port = 30008;
     std::string serve_host = "0.0.0.0";
+    int serve_max_batch = 0;      // <=0: 调度器默认
+    int64_t serve_max_context = 0;
     qwen4::EngineOptions opts;
 
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +142,10 @@ int main(int argc, char** argv) {
             serve_port = std::stoi(need("--port"));
         } else if (arg == "--host") {
             serve_host = need("--host");
+        } else if (arg == "--max-batch") {
+            serve_max_batch = std::stoi(need("--max-batch"));
+        } else if (arg == "--max-context") {
+            serve_max_context = std::stoll(need("--max-context"));
         } else if (arg == "--load") {
             load = true;
         } else if (arg == "--tokens") {
@@ -189,6 +197,8 @@ int main(int argc, char** argv) {
             qwen4::ServerOptions sopts;
             sopts.host = serve_host;
             sopts.port = serve_port;
+            sopts.max_batch = serve_max_batch;
+            sopts.max_context = serve_max_context;
             return qwen4::run_server(engine, sopts);
         }
         if (inspect || load || tokens.empty()) {

@@ -467,9 +467,11 @@ int64_t env_int(const char* name, int64_t fallback, int64_t lo, int64_t hi) {
     return static_cast<int64_t>(parsed);
 }
 
-// main.cpp 目前没有 --max-batch / --max-context，先用环境变量覆盖默认值。
-SchedulerConfig make_scheduler_config() {
+// --max-batch / --max-context（ServerOptions）优先；未给时读环境变量；都没有用默认值。
+SchedulerConfig make_scheduler_config(const ServerOptions& opts) {
     SchedulerConfig cfg;
+    if (opts.max_batch > 0) cfg.max_batch = opts.max_batch;
+    if (opts.max_context > 0) cfg.max_context = opts.max_context;
     cfg.max_batch = static_cast<int>(env_int("QWEN4_MAX_BATCH", cfg.max_batch, 1, 4096));
     cfg.max_context = env_int("QWEN4_MAX_CONTEXT", cfg.max_context, 1, INT64_MAX);
     return cfg;
@@ -918,7 +920,7 @@ int run_server(Engine& engine, const ServerOptions& options) {
     const bool tp_enabled = tp != nullptr && tp->enabled();
     const bool follower = tp_enabled && tp->rank() != 0;
 
-    SchedulerConfig scfg = make_scheduler_config();
+    SchedulerConfig scfg = make_scheduler_config(options);
     scfg.eos_token_id = detect_eos_token_id(engine);
     Scheduler sched(engine, scfg, /*leader=*/!follower);
 

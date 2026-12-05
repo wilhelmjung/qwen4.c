@@ -23,6 +23,10 @@ struct ServerOptions {
     std::string host = "0.0.0.0";
     int port = 30008;
     std::string model_name = "qwen4";
+    // 连续批处理：同时解码的最大序列数（<=0 用调度器默认）。
+    int max_batch = 0;
+    // 单请求 prompt + max_tokens 的上限（<=0 用调度器默认）。
+    int64_t max_context = 0;
     // 请求未给 max_tokens 时的默认生成长度。
     int64_t default_max_tokens = 32;
     // 单请求 max_tokens 上限，防止误用导致超长阻塞。
