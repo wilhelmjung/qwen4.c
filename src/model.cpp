@@ -22,8 +22,14 @@
 //     QWEN4_CUDA_GRAPH=0 关闭，回到逐算子 eager 路径（A/B 对照）。
 //   * T <= indexer_budget 时 QSA indexer 会选中全部因果 token，等价于全因果
 //     注意力，因此小 T 直接走全因果；长上下文 indexer 见 TODO。
+//   * 分块 prefill（Engine::forward_prefill_chunk）：一块 T 个 token 续接到已处理的
+//     seq_offset 个 token 之后。step=false 的路径按 seq_offset 区分：0 = 从空状态整段
+//     prefill（与原来完全相同），>0 = causal conv 用 state 里的历史左填充、GDN 以
+//     state.gdn_state 为初值、QSA 的 K/V 写到 [seq_offset, seq_offset+T) 且本块 query
+//     看得见 cache[:seq_offset+T]（见 qsa_attention_cont）。
 #include "model.hpp"
 
+#include <ATen/ops/_scaled_dot_product_flash_attention.h>
 #include <torch/torch.h>
 #include <torch/csrc/autograd/profiler.h>
 
@@ -131,21 +137,33 @@ Tensor causal_conv1d(const Tensor& x, const Tensor& w, int64_t dilation, bool si
     return y.transpose(1, 2).to(x.scalar_type());
 }
 
-// 单 token 的因果 depthwise conv1d 增量更新（decode 用）。
-//   x: [B, 1, C]，conv_state: [B, (K-1)*dilation, C]（原地更新），w: [C, 1, K]
-// 把 conv 历史拼到当前 token 前面，复用与 prefill 完全相同的 causal_conv1d，
-// 取最后一个输出位置，保证与全量重算的 conv 结果逐位一致。
-Tensor causal_conv1d_step(const Tensor& x, Tensor& conv_state, const Tensor& w,
+// 带历史的因果 depthwise conv1d：把 conv_state（x 之前的最后 span 个 token）作为左填充。
+//   x: [B, T, C]，conv_state: [B, span, C]（原地更新），w: [C, 1, K]，span = (K-1)*dilation
+// 历史拼到本块前面后复用与 prefill 完全相同的 causal_conv1d，取最后 T 个输出：第 t 个
+// 输出只用 conv_state 与 x[..t]，与整段从零左填充的结果逐位一致。decode（T=1）与
+// 分块 prefill（T>1）共用。
+Tensor causal_conv1d_cont(const Tensor& x, Tensor& conv_state, const Tensor& w,
                           int64_t dilation, bool silu) {
     const int64_t K = w.size(2);
     const int64_t span = (K - 1) * dilation;
-    TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == span,
-                "causal_conv1d_step: conv_state 应为 [B, ", span, ", C]");
-    auto window = torch::cat({conv_state, x}, /*dim=*/1);  // [B, span+1, C]
-    auto y = causal_conv1d(window, w, dilation, silu);     // [B, span+1, C]
+    const int64_t T = x.size(1);
+    TORCH_CHECK(T >= 1, "causal_conv1d_cont: T 至少为 1");
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == span &&
+                    conv_state.size(2) == x.size(2),
+                "causal_conv1d_cont: conv_state 应为 [B, ", span, ", ", x.size(2), "]");
+    auto window = torch::cat({conv_state, x}, /*dim=*/1);  // [B, span+T, C]
+    auto y = causal_conv1d(window, w, dilation, silu);     // [B, span+T, C]
     // 原地写回：conv_state 可能是 BatchState 某一行的视图，替换句柄会让绑定失效。
-    conv_state.copy_(window.narrow(1, 1, span));
-    return y.narrow(1, span, 1);
+    conv_state.copy_(window.narrow(1, T, span));
+    return y.narrow(1, span, T);
+}
+
+// 单 token 的因果 depthwise conv1d 增量更新（decode 用），即 causal_conv1d_cont 的 T=1。
+//   x: [B, 1, C]，conv_state: [B, (K-1)*dilation, C]（原地更新），w: [C, 1, K]
+Tensor causal_conv1d_step(const Tensor& x, Tensor& conv_state, const Tensor& w,
+                          int64_t dilation, bool silu) {
+    TORCH_CHECK(x.size(1) == 1, "causal_conv1d_step: 需要 T=1");
+    return causal_conv1d_cont(x, conv_state, w, dilation, silu);
 }
 
 // 从 prefill 的 pre-conv 输入里取最后 (K-1)*dilation 个 token 作为 conv 历史。
@@ -195,6 +213,44 @@ Tensor qsa_attention_chunked(const Tensor& q, const Tensor& k, const Tensor& v,
     TORCH_CHECK(Hq % Hk == 0, "qsa_attention_chunked: Hq 必须是 Hk 的整数倍");
     return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/true, scale,
                                                Hq != Hk);
+}
+
+// 分块 prefill 的 QSA 注意力：本块 n 个 query（全局位置 pos..pos+n-1）对 K/V cache 的
+// [0, pos+n) 做「块内因果」注意力（query i 只看得见 key_pos <= pos+i 的 key）。
+//   q: [B, Hq, n, D]，kc/vc: [B, Hk, capacity, D]（本块的 K/V 已写到 [pos, pos+n)）
+// 拆成两段 flash kernel 再按 log-sum-exp 合并：
+//   前缀段  q × K[0:pos)      （无 mask）
+//   本段    q × K[pos:pos+n)  （is_causal）
+//   o = o_a·exp(lse_a - lse) + o_b·exp(lse_b - lse)，lse = logaddexp(lse_a, lse_b)
+// 不用显式 attn_mask：Hq != Hk 时带 mask 的 SDPA 会落到 math backend，物化
+// [B,Hq,n,pos+n] 的分数矩阵（n=4096、pos+n=64K 时 >17 GB），且慢 3 倍以上。
+// 与整段 causal flash 不逐位相同（两段输出各自先舍入到 bf16 再合并），差异在 1e-3 量级。
+// 非 CUDA 设备没有 flash kernel，退回显式 mask。
+Tensor qsa_attention_cont(const Tensor& q, const Tensor& kc, const Tensor& vc, int64_t pos,
+                          double scale) {
+    const int64_t Hq = q.size(1), Hk = kc.size(1), n = q.size(2);
+    TORCH_CHECK(pos > 0 && pos + n <= kc.size(2), "qsa_attention_cont: pos/n 越界");
+    if (!q.device().is_cuda()) {
+        auto k = kc.narrow(2, 0, pos + n);
+        auto v = vc.narrow(2, 0, pos + n);
+        const auto i64 = torch::TensorOptions().dtype(torch::kLong).device(q.device());
+        auto cols = torch::arange(pos + n, i64).view({1, 1, 1, pos + n});
+        auto rows = (pos + torch::arange(n, i64)).view({1, 1, n, 1});
+        auto allow = cols <= rows;  // [1, 1, n, pos+n] bool，广播到 [B, 1, n, pos+n]
+        return torch::scaled_dot_product_attention(q, k, v, allow, 0.0, /*is_causal=*/false,
+                                                   scale, Hq != Hk);
+    }
+    auto flash = [&](const Tensor& k, const Tensor& v, bool causal) {
+        auto r = at::_scaled_dot_product_flash_attention(q, k, v, /*dropout_p=*/0.0, causal,
+                                                         /*return_debug_mask=*/false, scale);
+        return std::make_pair(std::get<0>(r), std::get<1>(r));
+    };
+    auto [oa, la] = flash(kc.narrow(2, 0, pos), vc.narrow(2, 0, pos), /*causal=*/false);
+    auto [ob, lb] = flash(kc.narrow(2, pos, n), vc.narrow(2, pos, n), /*causal=*/true);
+    auto lse = torch::logaddexp(la, lb);  // [B, Hq, n] fp32
+    auto wa = (la - lse).exp().unsqueeze(-1);
+    auto wb = (lb - lse).exp().unsqueeze(-1);
+    return (oa.to(torch::kFloat32) * wa + ob.to(torch::kFloat32) * wb).to(q.scalar_type());
 }
 
 // 部分 RoPE（rotary_dim 维），q: [B, Hq, T, D]，k: [B, Hk, T, D]。
@@ -856,35 +912,43 @@ struct Engine::Impl {
 
     // ---- PLE n-gram id ----
     // 复刻 reference 的 _shift_right_ignore_eos + layer_multipliers 哈希。
-    // 返回 [1, T, ngram_heads] int64（CPU）。
-    Tensor compute_ngram_ids(const std::vector<int64_t>& ids) const {
+    //   ids:       本块（或整段）的 T 个 token
+    //   prev:      ids 之前的 ngram_size-1 个 token（序列开头之前用 eos 填充）
+    //   since_eos: ids[0] 距上一个 eos 的 token 数，即它在段内的下标（见下）
+    // 返回 [1, T, ngram_heads] int64（CPU）。整段 prefill 传 prev 全 eos、since_eos=0，
+    // 与只按 ids 计算的原始实现逐位一致；分块 prefill 传 DecodeState 里的上文。
+    Tensor compute_ngram_ids(const std::vector<int64_t>& ids, const std::vector<int64_t>& prev,
+                             int64_t since_eos) const {
         const int64_t T = static_cast<int64_t>(ids.size());
-        const int64_t ctx = ple.ngram_size - 1;
+        const int64_t ns = ple.ngram_size, ctx = ns - 1;
+        TORCH_CHECK(static_cast<int64_t>(prev.size()) == ctx,
+                    "compute_ngram_ids: 上文应为 ", ctx, " 个 token");
+        // hist[ctx + t] = ids[t]，hist[0..ctx) = prev：下标即「块首为 ctx」的位置。
         const int64_t L = ctx + T;
         std::vector<int64_t> hist(static_cast<size_t>(L));
-        for (int64_t i = 0; i < ctx; ++i) hist[static_cast<size_t>(i)] = ple.eos;
+        for (int64_t i = 0; i < ctx; ++i) hist[static_cast<size_t>(i)] = prev[static_cast<size_t>(i)];
         for (int64_t i = 0; i < T; ++i) hist[static_cast<size_t>(ctx + i)] = ids[static_cast<size_t>(i)];
 
-        // previous_eos_inclusive = cummax(eos_positions)
-        std::vector<int64_t> cummax(static_cast<size_t>(L), -1);
-        int64_t cur = -1;
-        for (int64_t p = 0; p < L; ++p) {
-            if (hist[static_cast<size_t>(p)] == ple.eos) cur = p;
-            cummax[static_cast<size_t>(p)] = cur;
+        // pos_in_seg[t]：token t 距段首（上一个 eos 之后）的下标 = t - (上一个 eos 的下标 + 1)。
+        // 块首由 since_eos 延续；块内上一个 token 是 eos 则从 0 重新计数。
+        std::vector<int64_t> pos_in_seg(static_cast<size_t>(T));
+        for (int64_t t = 0; t < T; ++t) {
+            pos_in_seg[static_cast<size_t>(t)] =
+                (t == 0) ? since_eos
+                         : (ids[static_cast<size_t>(t - 1)] == ple.eos)
+                               ? 0
+                               : pos_in_seg[static_cast<size_t>(t - 1)] + 1;
         }
 
-        // shifted[s][t]：右移 s 位，段首/越界用 eos 填充
+        // shifted[s][t]：右移 s 位，越出段首的部分用 eos 填充
         std::vector<std::vector<int64_t>> shifted(
-            static_cast<size_t>(ple.ngram_size), std::vector<int64_t>(static_cast<size_t>(T)));
-        for (int64_t s = 0; s < ple.ngram_size; ++s) {
-            for (int64_t p = ctx; p < L; ++p) {
-                const int64_t prev_eos = (p == 0) ? -1 : cummax[static_cast<size_t>(p - 1)];
-                const int64_t seg_start = prev_eos + 1;
-                const int64_t pos_in_seg = p - seg_start;
-                const int64_t src = p - s;
-                const bool valid = (pos_in_seg >= s) && (src >= 0);
-                shifted[static_cast<size_t>(s)][static_cast<size_t>(p - ctx)] =
-                    valid ? hist[static_cast<size_t>(std::max<int64_t>(src, 0))] : ple.eos;
+            static_cast<size_t>(ns), std::vector<int64_t>(static_cast<size_t>(T)));
+        for (int64_t s = 0; s < ns; ++s) {
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t src = ctx + t - s;  // >= 0：s <= ctx
+                shifted[static_cast<size_t>(s)][static_cast<size_t>(t)] =
+                    (pos_in_seg[static_cast<size_t>(t)] >= s) ? hist[static_cast<size_t>(src)]
+                                                             : ple.eos;
             }
         }
 
@@ -913,6 +977,24 @@ struct Engine::Impl {
         return torch::from_blob(out.data(), {1, T, ple.ngram_heads},
                                 torch::TensorOptions().dtype(torch::kInt64))
             .clone();
+    }
+
+    // 整段（从序列开头算起）的 n-gram id：上文全是 eos 填充。
+    Tensor compute_ngram_ids(const std::vector<int64_t>& ids) const {
+        return compute_ngram_ids(
+            ids, std::vector<int64_t>(static_cast<size_t>(ple.ngram_size - 1), ple.eos), 0);
+    }
+
+    // 分块 prefill 一块的 n-gram id：上文取 st.ids 的最后 ngram_size-1 个（序列开头之前
+    // 仍是 eos 填充），块首的段内下标取 st.since_eos。
+    Tensor compute_ngram_ids_chunk(const DecodeState& st, const std::vector<int64_t>& ids) const {
+        const int64_t ctx = ple.ngram_size - 1;
+        std::vector<int64_t> prev(static_cast<size_t>(ctx), ple.eos);
+        for (int64_t i = 0; i < ctx; ++i) {
+            const int64_t g = static_cast<int64_t>(st.ids.size()) - ctx + i;
+            if (g >= 0) prev[static_cast<size_t>(i)] = st.ids[static_cast<size_t>(g)];
+        }
+        return compute_ngram_ids(ids, prev, st.since_eos);
     }
 
     // decode 时只算最后一个位置的 n-gram id（O(1)，不扫全序列），写入 out[ngram_heads]。
@@ -1013,10 +1095,12 @@ struct Engine::Impl {
 
     // ---- PLE 前向 ----
     // emb: [B, T, ngram_heads*head_dim] bf16（计算设备上），由 ple_embed 在主机上 gather
-    // 后搬来（prefill 用 compute_ngram_ids，decode 用 compute_ngram_ids_last；CUDA Graph
-    // 模式下是 replay 前填好的静态输入）。
+    // 后搬来（整段 prefill 用 compute_ngram_ids，分块 prefill 用 compute_ngram_ids_chunk，
+    // decode 用 compute_ngram_ids_last；CUDA Graph 模式下是 replay 前填好的静态输入）。
+    // step=false 时 seq_offset 是状态里已有的 token 数：0 = 从空状态整段（零左填充），
+    // >0 = 分块 prefill 的一块（用 s.ple_conv 左填充，块后写回）。
     Tensor ple_forward(const LayerWeights& lw, const Tensor& h, Tensor emb,
-                       const StateRef& s, bool step) {
+                       const StateRef& s, bool step, int64_t seq_offset) {
         const int64_t B = h.size(0), T = h.size(1);
         const int64_t hidden = cfg.hidden_size, hc = cfg.hc_count;
         // TP：n-gram 表按全局行区间切分，本 rank 只 gather 自己那 1/tp 行；
@@ -1043,10 +1127,13 @@ struct Engine::Impl {
             TORCH_CHECK(T == 1, "ple_forward: step 需要 T=1");
             conv_out = causal_conv1d_step(gated_normed, *s.ple_conv, lw.ple_conv1d,
                                           cfg.ngram_size, /*silu=*/true);
-        } else {
+        } else if (seq_offset == 0) {
             conv_out = causal_conv1d(gated_normed, lw.ple_conv1d, cfg.ngram_size, /*silu=*/true);
             s.ple_conv->copy_(conv_state_from(gated_normed, cfg.ngram_size,
                                                cfg.ple_conv_kernel_size));
+        } else {
+            conv_out = causal_conv1d_cont(gated_normed, *s.ple_conv, lw.ple_conv1d, cfg.ngram_size,
+                                          /*silu=*/true);
         }
         debug_dump("ple_emb", emb);
         debug_dump("ple_gated", gated_flat);
@@ -1096,8 +1183,10 @@ struct Engine::Impl {
 
     // step=false：整段 prefill（全量 conv）；step=true：单 token 增量（conv 历史）。
     // recurrent state 与 conv 历史在 s 上原地更新。
+    // step=false 时 seq_offset 是状态里已有的 token 数：0 = 从空状态整段（零左填充），
+    // >0 = 分块 prefill 的一块（用 s.gdn_conv 左填充；recurrent state 本来就以它为初值）。
     Tensor gdn_forward(const LayerWeights& lw, const Tensor& x, const StateRef& s, int64_t li,
-                       bool step) {
+                       bool step, int64_t seq_offset) {
         const int64_t B = x.size(0), T = x.size(1);
         const int64_t Hv = cfg.linear_num_value_heads / tp_world;
         const int64_t Dv = cfg.linear_value_head_dim;
@@ -1121,9 +1210,12 @@ struct Engine::Impl {
             TORCH_CHECK(T == 1, "gdn_forward: step 需要 T=1");
             qkv = causal_conv1d_step(qkv_pre, (*s.gdn_conv)[static_cast<size_t>(li)],
                                      lw.conv1d, /*dilation=*/1, /*silu=*/true);
-        } else {
+        } else if (seq_offset == 0) {
             qkv = causal_conv1d(qkv_pre, lw.conv1d, /*dilation=*/1, /*silu=*/true);
             (*s.gdn_conv)[static_cast<size_t>(li)].copy_(conv_state_from(qkv_pre, 1, K));
+        } else {
+            qkv = causal_conv1d_cont(qkv_pre, (*s.gdn_conv)[static_cast<size_t>(li)], lw.conv1d,
+                                     /*dilation=*/1, /*silu=*/true);
         }
         sync_ms(t, "conv");
         auto out = gdn_after_conv(lw, qkv, z, b, a, (*s.gdn_state)[static_cast<size_t>(li)], timing);
@@ -1132,14 +1224,16 @@ struct Engine::Impl {
     }
 
     // ---- QSA ----
-    // step=false：整段 prefill（全因果），调用方已保证 KV 容量 >= T；
+    // step=false：prefill，调用方已保证 KV 容量 >= seq_offset + T。seq_offset=0 是整段
+    // prefill（K/V 写到 [0,T)，全因果）；seq_offset>0 是分块 prefill 的一块（K/V 追加到
+    // [seq_offset, seq_offset+T)，本块 query 看得见 cache[:seq_offset+T]，因果只在块内）。
     // step=true：B 个序列各追加 1 个 KV（按各自 position 写入）。
     // TODO(qsa-indexer): T > indexer_budget 时需要 indexer 选 top-k 压缩块。
     // 当前 prefill 与 decode 都按全因果处理（T <= budget 时与 reference 等价）；
     // 长上下文下这是已知近似，indexer 的压缩 KV cache 尚未实现。
     Tensor qsa_forward(const LayerWeights& lw, const Tensor& x, const Tensor& positions,
                        const StateRef& s, int64_t li, bool step, int64_t kv_len,
-                       bool attn_full_capacity = false) {
+                       bool attn_full_capacity, int64_t seq_offset) {
         const int64_t B = x.size(0), T = x.size(1);
         const int64_t Hq = cfg.num_attention_heads / tp_world;
         const int64_t Hk = std::max<int64_t>(1, cfg.num_key_value_heads / tp_world);
@@ -1184,11 +1278,19 @@ struct Engine::Impl {
                                      1.0 / std::sqrt(static_cast<double>(D)),
                                      /*mask_always=*/attn_full_capacity);
         } else {
-            TORCH_CHECK(T <= kc.size(2), "qsa_forward: KV 容量不足（需在调用前扩容）");
-            kc.narrow(2, 0, T).copy_(k);
-            vc.narrow(2, 0, T).copy_(v);
+            TORCH_CHECK(seq_offset + T <= kc.size(2), "qsa_forward: KV 容量不足（需在调用前扩容）");
+            kc.narrow(2, seq_offset, T).copy_(k);
+            vc.narrow(2, seq_offset, T).copy_(v);
             const double scale = 1.0 / std::sqrt(static_cast<double>(D));
-            o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
+            if (seq_offset == 0) {
+                o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
+            } else if (T == 1) {
+                // 单 token 的块就是 decode：走与 step() 相同的无 mask flash 路径，逐位一致。
+                o = qsa_attention_decode(q, kc, vc, positions, seq_offset + 1, scale,
+                                         /*mask_always=*/false);
+            } else {
+                o = qsa_attention_cont(q, kc, vc, seq_offset, scale);
+            }
         }
         o = o * torch::sigmoid(gate.transpose(1, 2));
         o = o.transpose(1, 2).reshape({B, T, Hq * D});
@@ -1201,7 +1303,8 @@ struct Engine::Impl {
     // ---- DecoderLayer ----
     Tensor layer_forward(const LayerWeights& lw, Tensor h, const Tensor& positions,
                          const Tensor& ple_emb, const StateRef& s, int64_t li, bool step,
-                         int64_t kv_len, bool timing, bool attn_full_capacity = false) {
+                         int64_t kv_len, bool timing, bool attn_full_capacity = false,
+                         int64_t seq_offset = 0) {
         // timing 时按子块同步计时：PLE / attention 或 GDN 块（含 hc1）/ MoE 块（含 hc2）。
         auto mark = [&](const char* what, std::chrono::steady_clock::time_point& t) {
             if (!timing) return;
@@ -1213,16 +1316,16 @@ struct Engine::Impl {
         };
         auto t = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (lw.has_ple) {
-            h = h + ple_forward(lw, h, ple_emb, s, step);
+            h = h + ple_forward(lw, h, ple_emb, s, step, seq_offset);
             mark("ple", t);
         }
 
         auto hc1 = ops::hyper_connection(h, lw.attn_hc.norm, lw.attn_hc.down, lw.attn_hc.up,
                                          lw.attn_hc.inject, cfg.hc_count, cfg.hidden_size,
                                          cfg.hc_lowrank, cfg.rms_norm_eps);
-        auto a = lw.is_linear ? gdn_forward(lw, hc1.mixed, s, li, step)
+        auto a = lw.is_linear ? gdn_forward(lw, hc1.mixed, s, li, step, seq_offset)
                               : qsa_forward(lw, hc1.mixed, positions, s, li, step, kv_len,
-                                            attn_full_capacity);
+                                            attn_full_capacity, seq_offset);
         h = h + (a.unsqueeze(-2) * hc1.inj.unsqueeze(-1)).flatten(-2);
         mark(lw.is_linear ? "gdn" : "qsa", t);
 
@@ -1838,14 +1941,17 @@ struct Engine::Impl {
     // （计算设备上，或未定义）；状态在 s 上原地更新。step=true 时 T=1，kv_len 是本步最长的
     // KV 长度（= max(position)+1，调用方已保证容量足够）；attn_full_capacity=true 时 QSA 对
     // K/V 全容量做 mask 注意力（批处理路径），否则按 kv_len narrow（单序列 step()）。
+    // step=false 时 seq_offset 是状态里已有的 token 数：0 = 从空状态整段 prefill，
+    // >0 = 分块 prefill 的一块（见 prefill_chunk）。
     Tensor run_layers(Tensor h, const Tensor& positions, const Tensor& ple_emb,
-                      const StateRef& s, bool step, int64_t kv_len, bool attn_full_capacity = false) {
+                      const StateRef& s, bool step, int64_t kv_len, bool attn_full_capacity = false,
+                      int64_t seq_offset = 0) {
         // QWEN4_PROFILE_LAYERS=1：打印每层耗时（每层同步一次）。
         const bool timing = profile_layers() && device.is_cuda();
         for (int64_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             h = layer_forward(w.layers[static_cast<size_t>(l)], h, positions, ple_emb, s, l, step,
-                              kv_len, timing, attn_full_capacity);
+                              kv_len, timing, attn_full_capacity, seq_offset);
             if (timing) {
                 c10::cuda::device_synchronize();
                 std::fprintf(stderr, "[profile] layer %lld (%s%s) %.2f ms\n", static_cast<long long>(l),
@@ -1860,10 +1966,11 @@ struct Engine::Impl {
         return h;
     }
 
-    // 位置向量 -> 设备上的 [B, T]（单序列 prefill 为 0..T-1 的 [1, T]）。
-    Tensor positions_arange(int64_t T) {
-        return torch::arange(T, torch::TensorOptions().dtype(torch::kLong).device(device))
-            .view({1, T});
+    // 位置向量 -> 设备上的 [1, n]：begin..begin+n-1（单序列整段 prefill 为 0..T-1）。
+    Tensor positions_arange(int64_t begin, int64_t n) {
+        return torch::arange(begin, begin + n,
+                             torch::TensorOptions().dtype(torch::kLong).device(device))
+            .view({1, n});
     }
 
     Tensor positions_to_device(const std::vector<int64_t>& pos) {
@@ -1885,7 +1992,7 @@ struct Engine::Impl {
         ensure_kv_capacity(scratch, T);
         auto h = embed_tokens(ids);
         debug_dump("emb", h);
-        auto positions = positions_arange(T);
+        auto positions = positions_arange(0, T);
         Tensor ple_emb;
         if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids(ids));
         h = run_layers(h, positions, ple_emb, state_ref(scratch), /*step=*/false, T);
@@ -1898,27 +2005,47 @@ struct Engine::Impl {
         const int64_t T = static_cast<int64_t>(ids.size());
         TORCH_CHECK(T > 0, "prefill: 空输入");
         init_state(st);
-        // 容量在进层之前一次保证（绑定的 state 容量不够时会脱离批、按单序列扩容）。
-        ensure_kv_capacity(st, T);
-        st.ids = ids;
-        st.since_eos = 0;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            st.since_eos = (ids[i] == ple.eos) ? 0 : st.since_eos + 1;
-        }
-        auto h = embed_tokens(ids);
-        debug_dump("emb", h);
-        auto positions = positions_arange(T);
-        Tensor ple_emb;
-        if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids(ids));
         // QWEN4_TRACE_PREFILL=FILE：用 torch profiler 抓整段 prefill 的 Chrome trace。
         const char* trace_path = std::getenv("QWEN4_TRACE_PREFILL");
         std::optional<torch::autograd::profiler::RecordProfile> trace;
         if (trace_path != nullptr && *trace_path != '\0') trace.emplace(trace_path);
-        h = run_layers(h, positions, ple_emb, state_ref(st), /*step=*/false, T);
+        auto h = prefill_chunk(ids, st, 0, T);
         trace.reset();
-        st.position = T;
         // 只对最后一个位置算 lm_head：全序列的 fp32 logits 在 64K 时是 [1,64K,V/tp] ≈ 30 GB。
         return final_logits(h.narrow(1, T - 1, 1)).select(1, 0);  // [1, vocab]
+    }
+
+    // ---- 分块 prefill 的一块：处理 prompt[begin, begin+n)，返回本块隐状态 [1, n, hc*hidden] ----
+    // st 必须已处理 prompt[:begin]（首块：begin == 0 且 st.position == 0）。
+    //   * 位置 / RoPE 为 begin..begin+n-1；QSA 的 K/V 追加到 cache 的 [begin, begin+n)，
+    //     本块 query 看得见 cache[:begin+n]（因果只在块内，见 qsa_attention_cont）；
+    //   * GDN / PLE 的 causal conv 用 st 里的 conv 历史左填充，块后写回最后几个 token；
+    //     GDN 的 recurrent state 以 st.gdn_state 为初值，块后写回；
+    //   * PLE n-gram 的上文与段内位置取自 st.ids / st.since_eos，块后追加本块 token。
+    Tensor prefill_chunk(const std::vector<int64_t>& prompt, DecodeState& st, int64_t begin,
+                         int64_t n) {
+        torch::NoGradGuard guard;
+        const int64_t pos = st.position;
+        TORCH_CHECK(begin >= 0 && n > 0 && begin + n <= static_cast<int64_t>(prompt.size()),
+                    "prefill_chunk: 非法的 [begin, begin+n) = [", begin, ", ", begin + n, ")");
+        TORCH_CHECK(pos == begin, "prefill_chunk: state 已处理 ", pos, " 个 token，与 begin=",
+                    begin, " 不符（需从空状态按顺序处理）");
+        if (st.gdn_state.empty()) st = create_state();  // 默认构造的 state 惰性初始化
+        // 容量在进层之前一次保证（绑定的 state 容量不够时会脱离批、按单序列扩容）。
+        ensure_kv_capacity(st, pos + n);
+        std::vector<int64_t> ids(prompt.begin() + static_cast<std::ptrdiff_t>(begin),
+                                 prompt.begin() + static_cast<std::ptrdiff_t>(begin + n));
+        auto h = embed_tokens(ids);
+        debug_dump("emb", h);
+        auto positions = positions_arange(pos, n);
+        Tensor ple_emb;
+        if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids_chunk(st, ids));
+        h = run_layers(h, positions, ple_emb, state_ref(st), /*step=*/false, pos + n,
+                       /*attn_full_capacity=*/false, /*seq_offset=*/pos);
+        st.ids.insert(st.ids.end(), ids.begin(), ids.end());
+        for (int64_t t : ids) st.since_eos = (t == ple.eos) ? 0 : st.since_eos + 1;
+        st.position = pos + n;
+        return h;
     }
 
     // ---- decode：单 token 增量前向，返回 logits [1, vocab] ----
@@ -2222,20 +2349,21 @@ std::vector<float> Engine::forward_step(int64_t token, DecodeState& state) {
 
 size_t Engine::forward_prefill_chunk(const std::vector<int64_t>& prompt, DecodeState& state,
                                      size_t begin, int64_t max_chunk, std::vector<float>* out_last) {
-    // TODO(chunk): 真正的分块延续（KV 位置偏移、conv 历史左填充、GDN 状态跨块）。
-    // 当前一次性处理剩余全部 token，仅保证语义正确。
     impl_->load_weights();
-    TORCH_CHECK(begin == 0 || state.position == static_cast<int64_t>(begin),
-                "forward_prefill_chunk: 目前只支持从头开始");
-    (void)max_chunk;
-    auto logits = impl_->prefill(std::vector<int64_t>(prompt.begin() + static_cast<std::ptrdiff_t>(begin),
-                                                      prompt.end()),
-                                 state);
-    if (out_last) {
+    TORCH_CHECK(begin < prompt.size(), "forward_prefill_chunk: begin=", begin,
+                " 已到 prompt 末尾（", prompt.size(), " 个 token）");
+    TORCH_CHECK(max_chunk > 0, "forward_prefill_chunk: max_chunk 必须为正");
+    const int64_t n =
+        std::min<int64_t>(max_chunk, static_cast<int64_t>(prompt.size() - begin));
+    auto h = impl_->prefill_chunk(prompt, state, static_cast<int64_t>(begin), n);
+    const size_t end = begin + static_cast<size_t>(n);
+    // 只在最后一块算 lm_head，且只对最后一个位置（见 prefill 的显存说明）。
+    if (end == prompt.size() && out_last) {
+        auto logits = impl_->final_logits(h.narrow(1, n - 1, 1)).select(1, 0);  // [1, vocab]
         auto last = logits.to(torch::kFloat32).to(torch::kCPU).contiguous();
         out_last->assign(last.data_ptr<float>(), last.data_ptr<float>() + last.numel());
     }
-    return prompt.size();
+    return end;
 }
 
 std::vector<int64_t> Engine::forward_step_batch_argmax(const std::vector<int64_t>& tokens,

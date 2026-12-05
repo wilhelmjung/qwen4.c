@@ -42,6 +42,12 @@ target_compile_features(batch_decode_test PRIVATE cxx_std_20)
 target_include_directories(batch_decode_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
 target_link_libraries(batch_decode_test PRIVATE ${TORCH_LIBRARIES})
 
+# 分块 prefill（forward_prefill_chunk）的一致性 / 显存测试（不进 ctest：需要完整权重和 GPU）。
+add_executable(prefill_chunk_test tests/prefill_chunk_test.cpp src/config.cpp src/safetensors.cpp src/ops.cpp src/model.cpp)
+target_compile_features(prefill_chunk_test PRIVATE cxx_std_20)
+target_include_directories(prefill_chunk_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
+target_link_libraries(prefill_chunk_test PRIVATE ${TORCH_LIBRARIES})
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_safetensors tests/test_safetensors.cpp src/safetensors.cpp)
