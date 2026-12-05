@@ -16,6 +16,10 @@
 //   * decode 状态的更新一律原地写回（copy_ / scatter_ / zero_），不替换张量句柄：
 //     forward_step_batch_argmax 把参与批处理的 DecodeState 绑定成 BatchState 的
 //     行视图后，单序列 API 与批处理 API 可以交替作用于同一份存储。
+//   * 批处理 decode 默认捕获成 CUDA Graph（见「CUDA Graph」一节与 graph.hpp）：状态放在
+//     长期持有的 arena 里按行绑定，PLE 的 n-gram gather 在主机上算好作为静态输入，
+//     QSA 对全容量 K/V 做 mask 注意力，argmax 在图内算、replay 后只拷回 B 个 int64。
+//     QWEN4_CUDA_GRAPH=0 关闭，回到逐算子 eager 路径（A/B 对照）。
 //   * T <= indexer_budget 时 QSA indexer 会选中全部因果 token，等价于全因果
 //     注意力，因此小 T 直接走全因果；长上下文 indexer 见 TODO。
 #include "model.hpp"
@@ -37,8 +41,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "graph.hpp"
 #include "ops.hpp"
 #include "tp.hpp"
 
@@ -56,6 +62,9 @@ int g_tp_world = 1;
 // 分块，把 [B,Hq,T,T] 分数矩阵的显存从 O(T^2) 降到 O(chunk*T)。
 constexpr int64_t kQsaChunkThreshold = 2048;
 constexpr int64_t kQsaChunkSize = 1024;
+
+// CUDA Graph 的 B 桶：批大小 B 向上取到第一个 >= B 的桶，不足的行用占位输入补齐。
+constexpr int64_t kGraphBuckets[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 
 std::string shape_str(const std::vector<int64_t>& shape) {
     std::ostringstream os;
@@ -154,15 +163,18 @@ Tensor conv_state_from(const Tensor& x_pre, int64_t dilation, int64_t K) {
 // 只对该序列的有效前 pos+1 列做 softmax 完全一致）；实际只算最长的 kv_len 列。
 // GQA 用 view 广播而不是物化 repeat 后的 K/V。fp32 计算，输出转回 q 的 dtype。
 // decode 注意力：q [B,Hq,1,D] 对 KV cache 前 kv_len 个 key，SDPA bf16（GQA 由 kernel 处理）。
+// mask_always：B == 1 时也走 mask 路径。批处理 decode（eager 与 CUDA Graph）对全容量 K/V
+// 做 mask 注意力；eager 单序列 step() 按 kv_len narrow 且不加 mask。
 Tensor qsa_attention_decode(const Tensor& q, const Tensor& kc, const Tensor& vc,
-                            const Tensor& positions, int64_t kv_len, double scale) {
-    const int64_t B = q.size(0), Hq = q.size(1), D = q.size(3);
+                            const Tensor& positions, int64_t kv_len, double scale,
+                            bool mask_always) {
+    const int64_t B = q.size(0), Hq = q.size(1);
     const int64_t Hk = kc.size(1);
     TORCH_CHECK(Hq % Hk == 0, "qsa_attention_decode: Hq 必须是 Hk 的整数倍");
     TORCH_CHECK(kv_len > 0 && kv_len <= kc.size(2), "qsa_attention_decode: kv_len 越界");
     auto k = kc.narrow(2, 0, kv_len);  // [B, Hk, L, D]
     auto v = vc.narrow(2, 0, kv_len);
-    if (B == 1) {
+    if (B == 1 && !mask_always) {
         // 单序列：所有已写入的 key 都可见，无需 mask，走 flash kernel。
         return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/false, scale,
                                                    Hq != Hk);
@@ -408,6 +420,29 @@ struct Engine::Impl {
     int64_t gdn_chunk_min = 128;
     bool gdn_force_recurrent = false;
 
+    // ---- CUDA Graph（批处理 decode）----
+    // 每步 decode 的 CPU 侧 launch 开销主导耗时（算子数与 B 无关），把一步前向捕获成
+    // CUDA Graph 后 replay 只有一次 launch。要点（机制见 graph.hpp）：
+    //   * 解码状态放在长期持有的 arena_（[graph_rows_, ...] 的 BatchState）里：每个参与过
+    //     批处理的 DecodeState 绑定到其中一行并保持不动，批处理成员变化时只把新加入的
+    //     序列拷进 [0, B) 内的空闲行（slot >= B 的也下移），而不是整体重新拼接；
+    //   * 按 B 分桶（kGraphBuckets），[B, bucket) 用占位行（token / position / PLE 嵌入为 0，
+    //     结果丢弃）；arena 的 K/V 容量按 256 起的 2 倍桶预分配，扩容即丢弃全部图重捕；
+    //   * QSA 对全容量 K/V 做 mask 注意力（key_pos <= positions[b]），不按 kv_len narrow；
+    //   * PLE n-gram 表常驻主机：n-gram id 与行 gather 在 CPU 上算，结果作为静态输入
+    //     （固定页内存 -> non_blocking H2D）在 replay 前拷入；
+    //   * argmax 在图内算，replay 后只拷回 B 个 int64（本步唯一的同步点）。
+    // graphs_ 为空表示未启用（QWEN4_CUDA_GRAPH=0、非 CUDA 设备、TP>1、调试落盘 / 分层计时）；
+    // capture 失败则 graph_broken_ 置位，永久回退 eager。
+    std::unique_ptr<GraphCache> graphs_;
+    bool graph_broken_ = false;
+    int64_t graph_rows_ = 32;             // arena 行数 = 可用的最大桶
+    std::shared_ptr<BatchState> arena_;   // [graph_rows_, ...]，所有已捕获的图都读写它
+    std::vector<int64_t> arena_row_gen_;  // 每行最近一次分配的代数
+    std::unordered_set<int64_t> graph_failed_buckets_;  // capture 时 OOM 的桶（只对该桶回退 eager）
+    int64_t graph_steps_ = 0;              // 走过图路径（含回退）的步数，用于扩容 OOM 的退避
+    int64_t arena_oom_until_ = 0;          // 在此步数之前不再尝试 arena 扩容
+
     bool loaded = false;
     size_t load_tensors = 0;
     size_t load_bytes = 0;
@@ -433,6 +468,20 @@ struct Engine::Impl {
         }
         gdn_force_recurrent = std::getenv("QWEN4_GDN_RECURRENT") != nullptr;
         validate();
+        if (const char* cs = std::getenv("QWEN4_CUDA_GRAPH_MAX_BATCH")) {
+            const int64_t n = std::atoll(cs);
+            if (n > 0) {
+                graph_rows_ = 1;
+                for (int64_t s : kGraphBuckets) {
+                    if (s <= n) graph_rows_ = s;
+                }
+            }
+        }
+        if (graph_wanted()) {
+            const int64_t ple_dim =
+                (opts.load_ple && !cfg.ple_layer_ids.empty()) ? cfg.ple_embed_dim : 1;
+            graphs_ = std::make_unique<GraphCache>(device, cfg.vocab_size, ple_dim);
+        }
     }
 
     // 本 rank 在某个被切分维度上的 [start, len)。
@@ -866,13 +915,12 @@ struct Engine::Impl {
             .clone();
     }
 
-    // decode 时只算最后一个位置的 n-gram id（O(1)，不扫全序列）。
+    // decode 时只算最后一个位置的 n-gram id（O(1)，不扫全序列），写入 out[ngram_heads]。
     // since_eos 是「当前 token 之前、距上一个 eos 的 token 数」，与
     // compute_ngram_ids 里 pos_in_seg 的定义一致。
-    Tensor compute_ngram_ids_last(const std::vector<int64_t>& ids, int64_t since_eos) const {
+    void ngram_ids_last(const std::vector<int64_t>& ids, int64_t since_eos, int64_t* out) const {
         const int64_t t = static_cast<int64_t>(ids.size()) - 1;
         const int64_t orders = ple.ngram_size - 1;
-        std::vector<int64_t> out(static_cast<size_t>(ple.ngram_heads));
         for (int64_t o = 0; o < orders; ++o) {
             const int64_t n = o + 2;
             uint64_t mixed = 0;
@@ -896,6 +944,11 @@ struct Engine::Impl {
                 out[static_cast<size_t>(h)] = r + ple.offsets[static_cast<size_t>(h)];
             }
         }
+    }
+
+    Tensor compute_ngram_ids_last(const std::vector<int64_t>& ids, int64_t since_eos) const {
+        std::vector<int64_t> out(static_cast<size_t>(ple.ngram_heads));
+        ngram_ids_last(ids, since_eos, out.data());
         return torch::from_blob(out.data(), {1, 1, ple.ngram_heads},
                                 torch::TensorOptions().dtype(torch::kInt64))
             .clone();
@@ -903,27 +956,71 @@ struct Engine::Impl {
 
     // 批处理 decode 的 PLE n-gram id：每个序列只算最后一个位置，拼成 [B, 1, ngram_heads]。
     Tensor ngram_ids_last_batch(const std::vector<DecodeState*>& sts) {
-        std::vector<Tensor> parts;
-        parts.reserve(sts.size());
-        for (const auto* st : sts) {
-            parts.push_back(compute_ngram_ids_last(st->ids, st->since_eos));
+        const int64_t B = static_cast<int64_t>(sts.size());
+        std::vector<int64_t> out(static_cast<size_t>(B * ple.ngram_heads));
+        for (int64_t b = 0; b < B; ++b) {
+            ngram_ids_last(sts[static_cast<size_t>(b)]->ids, sts[static_cast<size_t>(b)]->since_eos,
+                           out.data() + b * ple.ngram_heads);
         }
-        return parts.size() == 1 ? parts[0] : torch::cat(parts, /*dim=*/0);
+        return torch::from_blob(out.data(), {B, 1, ple.ngram_heads},
+                                torch::TensorOptions().dtype(torch::kInt64))
+            .clone();
+    }
+
+    // PLE n-gram 表的行 gather（主机侧）：ids[k] 对应的 [head_dim] 行写到 out + k*stride，
+    // 越界 id（TP 下属于其他 rank 的行区间）保持 out 里的原值（调用方已清零）。与
+    // ops::ple_embedding_gather 逐位一致，但只做 n 次按行 memcpy，不扫 128 个分片。
+    void ple_gather_rows(const int64_t* ids, int64_t n, const LayerWeights& lw, char* out,
+                         int64_t stride) const {
+        const int64_t D = lw.ple_shards[0].size(-1);
+        const int64_t rps = ple.rows_per_shard, nshards = static_cast<int64_t>(lw.ple_shards.size());
+        const size_t esz = lw.ple_shards[0].element_size();
+        const size_t bytes = static_cast<size_t>(D) * esz;
+        for (int64_t k = 0; k < n; ++k) {
+            const int64_t id = ids[k];
+            const int64_t shard = id >= 0 ? id / rps : -1;
+            if (shard < 0 || shard >= nshards) continue;
+            const Tensor& t = lw.ple_shards[static_cast<size_t>(shard)];
+            const int64_t row = id - shard * rps;
+            std::memcpy(out + static_cast<ptrdiff_t>(k) * stride,
+                        static_cast<const char*>(t.data_ptr()) +
+                            static_cast<ptrdiff_t>(row) * t.stride(0) * static_cast<ptrdiff_t>(esz),
+                        bytes);
+        }
+    }
+
+    // local_ids: [..., ngram_heads] int64（主机）-> [..., ngram_heads*head_dim]（分片 dtype，主机）。
+    Tensor ple_gather_cpu(const Tensor& local_ids, const LayerWeights& lw) const {
+        const int64_t H = local_ids.size(-1), D = lw.ple_shards[0].size(-1);
+        auto flat = local_ids.to(torch::kLong).contiguous().reshape({-1});
+        const int64_t N = flat.numel();
+        auto out = torch::zeros({N, D}, lw.ple_shards[0].options());
+        ple_gather_rows(flat.data_ptr<int64_t>(), N, lw, static_cast<char*>(out.data_ptr()),
+                        static_cast<int64_t>(D * lw.ple_shards[0].element_size()));
+        auto sizes = local_ids.sizes().vec();
+        sizes.back() = H * D;
+        return out.reshape(sizes);
+    }
+
+    // PLE 层的 n-gram 嵌入：ids [..., ngram_heads] int64（主机）-> 计算设备上的
+    // [..., ngram_heads*head_dim] bf16。n-gram 表常驻主机，gather 只能发生在 CPU，
+    // 所以 CUDA Graph 把这一步的结果当作静态输入（见 fill_graph_inputs）。
+    Tensor ple_embed(const Tensor& nids) const {
+        debug_dump_i64("ngram_ids", nids);
+        return ple_gather_cpu(nids - ple.row_base, w.layers[static_cast<size_t>(ple_layer)])
+            .to(device);
     }
 
     // ---- PLE 前向 ----
-    // nids: [B, T, ngram_heads] int64 CPU（prefill 用 compute_ngram_ids，
-    // decode 用 compute_ngram_ids_last，批处理时按序列拼在 B 维）。
-    Tensor ple_forward(const LayerWeights& lw, const Tensor& h, const Tensor& nids,
+    // emb: [B, T, ngram_heads*head_dim] bf16（计算设备上），由 ple_embed 在主机上 gather
+    // 后搬来（prefill 用 compute_ngram_ids，decode 用 compute_ngram_ids_last；CUDA Graph
+    // 模式下是 replay 前填好的静态输入）。
+    Tensor ple_forward(const LayerWeights& lw, const Tensor& h, Tensor emb,
                        const StateRef& s, bool step) {
         const int64_t B = h.size(0), T = h.size(1);
         const int64_t hidden = cfg.hidden_size, hc = cfg.hc_count;
-        debug_dump_i64("ngram_ids", nids);
         // TP：n-gram 表按全局行区间切分，本 rank 只 gather 自己那 1/tp 行；
-        // 越界 id 在 ple_embedding_gather 里自然落到零，all-reduce 后得到完整嵌入。
-        auto local_ids = nids - ple.row_base;
-        auto emb = ops::ple_embedding_gather(local_ids, lw.ple_shards, ple.rows_per_shard);
-        emb = emb.to(h.device());  // [1, T, ple_embed_dim]
+        // 越界 id 在 ple_gather_rows 里保持为零，all-reduce 后得到完整嵌入。
         tp.all_reduce_sum(emb);
 
         auto key = ops::rms_norm_grouped(linear_fwd(emb, lw.ple_key_proj), lw.ple_norm_key,
@@ -1041,7 +1138,8 @@ struct Engine::Impl {
     // 当前 prefill 与 decode 都按全因果处理（T <= budget 时与 reference 等价）；
     // 长上下文下这是已知近似，indexer 的压缩 KV cache 尚未实现。
     Tensor qsa_forward(const LayerWeights& lw, const Tensor& x, const Tensor& positions,
-                       const StateRef& s, int64_t li, bool step, int64_t kv_len) {
+                       const StateRef& s, int64_t li, bool step, int64_t kv_len,
+                       bool attn_full_capacity = false) {
         const int64_t B = x.size(0), T = x.size(1);
         const int64_t Hq = cfg.num_attention_heads / tp_world;
         const int64_t Hk = std::max<int64_t>(1, cfg.num_key_value_heads / tp_world);
@@ -1076,8 +1174,15 @@ struct Engine::Impl {
             auto idx = positions.reshape({B, 1, 1, 1}).expand({B, Hk, 1, D}).contiguous();
             kc.scatter_(/*dim=*/2, idx, k);
             vc.scatter_(/*dim=*/2, idx, v);
-            o = qsa_attention_decode(q, kc, vc, positions, kv_len,
-                                     1.0 / std::sqrt(static_cast<double>(D)));
+            // 批处理 decode（eager 与 CUDA Graph）传 attn_full_capacity=true：对全容量 K/V 做 mask
+            // 注意力（key_pos <= positions[b]）。kv_len 是主机整数，不能进 capture，图模式必须按
+            // 全容量算；eager 批路径也走同一条，使 QWEN4_CUDA_GRAPH=0/1 的结果逐位一致（math
+            // backend 的 softmax 归约长度不同会差 1 个 bf16 ulp），A/B 只差 launch 开销。
+            // 单序列 step() 保持原样：按 kv_len narrow、不加 mask。
+            const int64_t attn_len = attn_full_capacity ? kc.size(2) : kv_len;
+            o = qsa_attention_decode(q, kc, vc, positions, attn_len,
+                                     1.0 / std::sqrt(static_cast<double>(D)),
+                                     /*mask_always=*/attn_full_capacity);
         } else {
             TORCH_CHECK(T <= kc.size(2), "qsa_forward: KV 容量不足（需在调用前扩容）");
             kc.narrow(2, 0, T).copy_(k);
@@ -1095,8 +1200,8 @@ struct Engine::Impl {
 
     // ---- DecoderLayer ----
     Tensor layer_forward(const LayerWeights& lw, Tensor h, const Tensor& positions,
-                         const Tensor& nids, const StateRef& s, int64_t li, bool step,
-                         int64_t kv_len, bool timing) {
+                         const Tensor& ple_emb, const StateRef& s, int64_t li, bool step,
+                         int64_t kv_len, bool timing, bool attn_full_capacity = false) {
         // timing 时按子块同步计时：PLE / attention 或 GDN 块（含 hc1）/ MoE 块（含 hc2）。
         auto mark = [&](const char* what, std::chrono::steady_clock::time_point& t) {
             if (!timing) return;
@@ -1108,7 +1213,7 @@ struct Engine::Impl {
         };
         auto t = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (lw.has_ple) {
-            h = h + ple_forward(lw, h, nids, s, step);
+            h = h + ple_forward(lw, h, ple_emb, s, step);
             mark("ple", t);
         }
 
@@ -1116,7 +1221,8 @@ struct Engine::Impl {
                                          lw.attn_hc.inject, cfg.hc_count, cfg.hidden_size,
                                          cfg.hc_lowrank, cfg.rms_norm_eps);
         auto a = lw.is_linear ? gdn_forward(lw, hc1.mixed, s, li, step)
-                              : qsa_forward(lw, hc1.mixed, positions, s, li, step, kv_len);
+                              : qsa_forward(lw, hc1.mixed, positions, s, li, step, kv_len,
+                                            attn_full_capacity);
         h = h + (a.unsqueeze(-2) * hc1.inj.unsqueeze(-1)).flatten(-2);
         mark(lw.is_linear ? "gdn" : "qsa", t);
 
@@ -1233,6 +1339,7 @@ struct Engine::Impl {
         st.batch = bs;
         st.slot = slot;
         st.kv_capacity = bs->kv_capacity;
+        st.bind_gen = 0;
     }
 
     // 脱离批处理：把行视图复制成自有存储的单序列状态（标量字段不变）。
@@ -1328,6 +1435,350 @@ struct Engine::Impl {
         return nb;
     }
 
+    // ---- CUDA Graph：arena 与一步图前向 ----
+    bool graph_wanted() const {
+        // tp.hpp 的 all-reduce / all-gather 含 device_synchronize，不能进 capture。
+        if (!device.is_cuda() || tp_world > 1) return false;
+        if (std::getenv("QWEN4_DUMP_DIR") != nullptr || profile_layers()) return false;
+        const char* v = std::getenv("QWEN4_CUDA_GRAPH");
+        return !(v != nullptr && std::string(v) == "0");
+    }
+
+    // B -> 桶大小；超过 arena 行数时返回 -1（调用方走 eager）。
+    int64_t graph_bucket_for(int64_t B) const {
+        for (int64_t s : kGraphBuckets) {
+            if (s >= B) return s <= graph_rows_ ? s : -1;
+        }
+        return -1;
+    }
+
+    // K/V 容量桶：256 起按 2 倍递增。
+    static int64_t kv_capacity_bucket(int64_t need) {
+        int64_t cap = 256;
+        while (cap < need) cap *= 2;
+        return cap;
+    }
+
+    // 分配 [rows, ...] 的全零 BatchState（arena 与 warmup 用的 scratch 共用）。
+    std::shared_ptr<BatchState> allocate_arena(int64_t rows, int64_t cap) const {
+        auto bs = std::make_shared<BatchState>();
+        bs->size = rows;
+        bs->kv_capacity = cap;
+        const int64_t Hv = cfg.linear_num_value_heads / tp_world;
+        const int64_t Dk = cfg.linear_key_head_dim, Dv = cfg.linear_value_head_dim;
+        const int64_t conv_dim = cfg.linear_conv_dim() / tp_world;
+        const int64_t gdn_span = cfg.linear_conv_kernel_dim - 1;  // dilation = 1
+        const int64_t ple_span = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        const int64_t Hk = std::max<int64_t>(1, cfg.num_key_value_heads / tp_world);
+        const int64_t D = cfg.head_dim;
+        const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+        const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+        const size_t L = w.layers.size();
+        bs->gdn_state.resize(L);
+        bs->gdn_conv.resize(L);
+        bs->qsa_k.resize(L);
+        bs->qsa_v.resize(L);
+        for (size_t i = 0; i < L; ++i) {
+            if (w.layers[i].is_linear) {
+                bs->gdn_state[i] = torch::zeros({rows, Hv, Dk, Dv}, f32);
+                bs->gdn_conv[i] = torch::zeros({rows, gdn_span, conv_dim}, bf16);
+            } else {
+                bs->qsa_k[i] = torch::zeros({rows, Hk, cap, D}, bf16);
+                bs->qsa_v[i] = torch::zeros({rows, Hk, cap, D}, bf16);
+            }
+        }
+        if (ple_layer >= 0) {
+            bs->ple_conv = torch::zeros({rows, ple_span, cfg.hc_hidden_size()}, bf16);
+        }
+        return bs;
+    }
+
+    // arena 容量不足时重新分配：GDN state / conv 历史 / PLE conv 的形状与容量无关，直接
+    // 共享存储；只重新分配 K/V 并拷入旧列。旧图引用的 K/V 地址随之失效，全部丢弃。
+    // 显存不足时返回 false（arena 保持原样，本批走 eager；长上下文结束后图自动恢复）。
+    bool grow_arena(int64_t kv_need) {
+        const int64_t old_cap = arena_ ? arena_->kv_capacity : 0;
+        const int64_t cap = kv_capacity_bucket(std::max(kv_need, old_cap * 2));
+        std::shared_ptr<BatchState> nb;
+        try {
+            nb = allocate_arena(graph_rows_, cap);
+            if (arena_) {
+                nb->gdn_state = arena_->gdn_state;  // Tensor 句柄共享存储
+                nb->gdn_conv = arena_->gdn_conv;
+                nb->ple_conv = arena_->ple_conv;
+                for (size_t i = 0; i < nb->qsa_k.size(); ++i) {
+                    if (!nb->qsa_k[i].defined()) continue;
+                    nb->qsa_k[i].narrow(2, 0, old_cap).copy_(arena_->qsa_k[i]);
+                    nb->qsa_v[i].narrow(2, 0, old_cap).copy_(arena_->qsa_v[i]);
+                }
+            }
+        } catch (const c10::OutOfMemoryError& e) {
+            std::string msg = e.what();
+            msg = msg.substr(0, msg.find('\n'));
+            std::fprintf(stderr, "[graph] arena 扩容到 kv_capacity=%lld 显存不足，本批回退 eager：%s\n",
+                         static_cast<long long>(cap), msg.c_str());
+            arena_oom_until_ = graph_steps_ + 200;  // 之后一段时间不再尝试扩容
+            return false;
+        }
+        arena_ = nb;
+        // arena_row_gen_ 不重置：行号不变，行的代数要跨扩容延续（检测行被复用）。
+        if (arena_row_gen_.size() != static_cast<size_t>(graph_rows_)) {
+            arena_row_gen_.assign(static_cast<size_t>(graph_rows_), 0);
+        }
+        graph_failed_buckets_.clear();
+        if (graphs_) graphs_->clear();
+        return true;
+    }
+
+    // 把 st 的状态拷到 bs 第 r 行：GDN state / conv 历史 / PLE conv 全量，K/V 拷前
+    // min(容量) 列（之后的列是残留数据，注意力按 position 屏蔽）。
+    void copy_state_into_row(const DecodeState& st, BatchState& bs, int64_t r) const {
+        for (size_t i = 0; i < bs.gdn_state.size(); ++i) {
+            if (bs.gdn_state[i].defined()) bs.gdn_state[i].narrow(0, r, 1).copy_(st.gdn_state[i]);
+            if (bs.gdn_conv[i].defined()) bs.gdn_conv[i].narrow(0, r, 1).copy_(st.gdn_conv[i]);
+            if (!bs.qsa_k[i].defined()) continue;
+            const int64_t have = std::min<int64_t>(st.qsa_k[i].size(2), bs.kv_capacity);
+            bs.qsa_k[i].narrow(0, r, 1).narrow(2, 0, have).copy_(st.qsa_k[i].narrow(2, 0, have));
+            bs.qsa_v[i].narrow(0, r, 1).narrow(2, 0, have).copy_(st.qsa_v[i].narrow(2, 0, have));
+        }
+        if (bs.ple_conv.defined()) bs.ple_conv.narrow(0, r, 1).copy_(st.ple_conv);
+    }
+
+    // 图模式的批处理状态绑定。返回 false 表示 B 超过 arena 行数（调用方走 eager）。
+    // 已在 arena 上且 slot < B 的保持原行（零拷贝）；其余（未绑定、或 slot >= B 需要
+    // 下移）分配到 [0, B) 的空闲行并拷入。arena 容量不足时先扩容。
+    //
+    // 注意 arena 的 GDN state / conv 历史 / PLE conv 存储在扩容前后是共享的：状态从一行
+    // 搬到另一行时直接 copy_ 会在交换式排列下覆盖尚未搬走的行，所以搬动前先把这类张量
+    // 克隆成快照；目标行就是自己原行的（含扩容后的原行重绑）只改句柄不拷贝。
+    bool acquire_arena(const std::vector<DecodeState*>& sts, int64_t kv_need,
+                       std::vector<int64_t>& row_of) {
+        const int64_t B = static_cast<int64_t>(sts.size());
+        if (B > graph_rows_) return false;
+        if (!arena_ || kv_need > arena_->kv_capacity) {
+            if (graph_steps_ < arena_oom_until_) return false;
+            if (!grow_arena(kv_need)) return false;
+        }
+        std::vector<bool> used(static_cast<size_t>(B), false);
+        row_of.assign(static_cast<size_t>(B), -1);
+        for (int64_t i = 0; i < B; ++i) {
+            const DecodeState& st = *sts[static_cast<size_t>(i)];
+            if (st.slot < 0 || st.slot >= B) continue;
+            // 绑定在扩容前的旧 arena 上也一样：存储共享、K/V 已整行拷入新 arena，行号不变。
+            if (st.batch != arena_ && !shares_arena_storage(st)) continue;
+            TORCH_CHECK(!used[static_cast<size_t>(st.slot)], "acquire_arena: arena 第 ", st.slot,
+                        " 行被两个 DecodeState 同时占用（拷贝出来的 DecodeState 不能当作两个"
+                        "独立序列使用）");
+            row_of[static_cast<size_t>(i)] = st.slot;
+            used[static_cast<size_t>(st.slot)] = true;
+        }
+        int64_t next = 0;
+        for (int64_t i = 0; i < B; ++i) {
+            if (row_of[static_cast<size_t>(i)] >= 0) continue;
+            while (used[static_cast<size_t>(next)]) ++next;
+            row_of[static_cast<size_t>(i)] = next;
+            used[static_cast<size_t>(next)] = true;
+        }
+        // 第一遍：原行（或扩容前 arena 的同一行）上的状态只重绑句柄；其余登记为待搬入。
+        std::vector<DecodeState*> movers;
+        std::vector<int64_t> mover_rows;
+        for (int64_t i = 0; i < B; ++i) {
+            DecodeState& st = *sts[static_cast<size_t>(i)];
+            const int64_t r = row_of[static_cast<size_t>(i)];
+            if (st.slot == r && shares_arena_storage(st)) {
+                TORCH_CHECK(st.bind_gen == arena_row_gen_[static_cast<size_t>(r)],
+                            "acquire_arena: 序列绑定的 arena 行已被别的序列复用（已绑定到 arena 的"
+                            "DecodeState 离开批处理后不能再回到 forward_step_batch_*）");
+                const int64_t gen = st.bind_gen;
+                bind(st, arena_, r);  // 扩容后 K/V 句柄要指向新的张量
+                st.bind_gen = gen;
+                continue;
+            }
+            movers.push_back(&st);
+            mover_rows.push_back(r);
+        }
+        // 第二遍：先快照所有与 arena 共享存储的源，再写入目标行。
+        std::vector<DecodeState> snaps(movers.size());
+        for (size_t m = 0; m < movers.size(); ++m) {
+            const DecodeState& st = *movers[m];
+            DecodeState& snap = snaps[m];
+            snap = st;
+            if (!shares_arena_storage(st)) continue;
+            for (auto& t : snap.gdn_state) {
+                if (t.defined()) t = t.clone();
+            }
+            for (auto& t : snap.gdn_conv) {
+                if (t.defined()) t = t.clone();
+            }
+            if (snap.ple_conv.defined()) snap.ple_conv = snap.ple_conv.clone();
+        }
+        for (size_t m = 0; m < movers.size(); ++m) {
+            DecodeState& st = *movers[m];
+            copy_state_into_row(snaps[m], *arena_, mover_rows[m]);
+            bind(st, arena_, mover_rows[m]);
+            st.bind_gen = ++arena_row_gen_[static_cast<size_t>(mover_rows[m])];
+        }
+        return true;
+    }
+
+    // st 的 GDN state 是否就是 arena 的存储（arena 自身、或扩容前的旧 arena）。
+    bool shares_arena_storage(const DecodeState& st) const {
+        for (size_t i = 0; i < arena_->gdn_state.size(); ++i) {
+            if (arena_->gdn_state[i].defined() && st.gdn_state[i].defined()) {
+                return arena_->gdn_state[i].is_alias_of(st.gdn_state[i]);
+            }
+        }
+        return false;
+    }
+
+    // 图模式的一步 decode 前向（warmup 与 capture 共用）：bs 的前 B 行是状态，原地更新。
+    void graph_forward(const BatchState& bs, int64_t B, const Tensor& tokens,
+                       const Tensor& positions, const Tensor& ple_emb, Tensor& out_logits,
+                       Tensor& out_argmax) {
+        torch::NoGradGuard guard;
+        BatchState rows;  // 前 B 行的视图（只是句柄操作）
+        rows.kv_capacity = bs.kv_capacity;
+        auto views = [&](const std::vector<Tensor>& src, std::vector<Tensor>& dst) {
+            dst.reserve(src.size());
+            for (const auto& t : src) dst.push_back(t.defined() ? t.narrow(0, 0, B) : Tensor());
+        };
+        views(bs.gdn_state, rows.gdn_state);
+        views(bs.gdn_conv, rows.gdn_conv);
+        views(bs.qsa_k, rows.qsa_k);
+        views(bs.qsa_v, rows.qsa_v);
+        rows.ple_conv = bs.ple_conv.defined() ? bs.ple_conv.narrow(0, 0, B) : Tensor();
+        auto h = embed_tokens_batch(tokens);
+        h = run_layers(h, positions.view({B, 1}), ple_emb, state_ref(rows), /*step=*/true,
+                       bs.kv_capacity, /*attn_full_capacity=*/true);
+        auto logits = final_logits(h).select(1, 0);  // [B, vocab]
+        out_logits.copy_(logits);
+        out_argmax.copy_(logits.argmax(/*dim=*/-1));
+    }
+
+    // 把本步输入写进桶的固定页缓冲：占位行的 token / position / PLE 嵌入全 0，活跃行按
+    // row_of 放到对应行。
+    void fill_graph_inputs(GraphBucket& bk, const std::vector<int64_t>& tokens,
+                           const std::vector<DecodeState*>& sts,
+                           const std::vector<int64_t>& row_of) {
+        const int64_t B = static_cast<int64_t>(sts.size());
+        int64_t* tp = bk.pin_tokens.data_ptr<int64_t>();
+        int64_t* pp = bk.pin_positions.data_ptr<int64_t>();
+        std::fill(tp, tp + bk.B, static_cast<int64_t>(0));
+        std::fill(pp, pp + bk.B, static_cast<int64_t>(0));
+        for (int64_t i = 0; i < B; ++i) {
+            tp[row_of[static_cast<size_t>(i)]] = tokens[static_cast<size_t>(i)];
+            pp[row_of[static_cast<size_t>(i)]] = sts[static_cast<size_t>(i)]->position;
+        }
+        if (ple_layer < 0) return;
+        const LayerWeights& lw = w.layers[static_cast<size_t>(ple_layer)];
+        const int64_t H = ple.ngram_heads, D = lw.ple_shards[0].size(-1);
+        Tensor emb = bk.pin_emb.view({bk.B, H * D});
+        emb.zero_();
+        std::vector<int64_t> nid(static_cast<size_t>(H));
+        const int64_t stride = static_cast<int64_t>(D * lw.ple_shards[0].element_size());
+        for (int64_t i = 0; i < B; ++i) {
+            const DecodeState& st = *sts[static_cast<size_t>(i)];
+            ngram_ids_last(st.ids, st.since_eos, nid.data());
+            for (int64_t h = 0; h < H; ++h) nid[static_cast<size_t>(h)] -= ple.row_base;
+            ple_gather_rows(nid.data(), H, lw,
+                            static_cast<char*>(emb[row_of[static_cast<size_t>(i)]].data_ptr()),
+                            stride);
+        }
+    }
+
+    // 图路径的一步 decode。返回 false 表示本次没有走图（B 超过 arena 行数，或 capture
+    // 失败已永久回退），且尚未修改任何状态，调用方走 eager 路径；true 表示已完成。
+    bool step_batch_graph(const std::vector<int64_t>& tokens, const std::vector<DecodeState*>& sts,
+                          bool want_logits, std::vector<int64_t>& next,
+                          std::vector<std::vector<float>>* logits_out) {
+        const int64_t B = static_cast<int64_t>(sts.size());
+        const int64_t bucket = graph_bucket_for(B);
+        if (bucket < 0) return false;
+        int64_t kv_need = 0;
+        for (const auto* st : sts) {
+            TORCH_CHECK(st->position > 0, "step_batch: 序列尚未 prefill");
+            kv_need = std::max(kv_need, st->position + 1);
+        }
+        ++graph_steps_;
+
+        // 阶段 1：绑定行、必要时 capture。此阶段不改任何解码状态；capture 失败时本步回退
+        // eager（显存不足只放弃这个桶，其他错误永久回退）。
+        // acquire_arena 的检查（同一行被两个状态占用等）属于 API 误用，照常抛出。
+        std::vector<int64_t> row_of;
+        if (!acquire_arena(sts, kv_need, row_of)) return false;
+        if (graph_failed_buckets_.count(bucket)) return false;  // 该桶 capture 曾 OOM
+        GraphBucket* bk = graphs_->find(bucket);
+        if (bk == nullptr) {
+            // scratch 经 shared_ptr 的 shared_ptr 持有：warmup 结束后由 warm_done 释放，
+            // capture 期间不再占显存。
+            auto scratch = std::make_shared<std::shared_ptr<BatchState>>(
+                allocate_arena(bucket, arena_->kv_capacity));
+            auto warm = [this, scratch, bucket](const Tensor& t, const Tensor& p, const Tensor& e,
+                                                Tensor& lo, Tensor& am) {
+                graph_forward(**scratch, bucket, t, p, e, lo, am);
+            };
+            auto warm_done = [scratch]() { scratch->reset(); };
+            auto step = [this, bucket](const Tensor& t, const Tensor& p, const Tensor& e,
+                                       Tensor& lo, Tensor& am) {
+                graph_forward(*arena_, bucket, t, p, e, lo, am);
+            };
+            try {
+                bk = &graphs_->capture(bucket, arena_->kv_capacity, warm, step, warm_done);
+                std::fprintf(stderr, "[graph] captured B=%lld kv_capacity=%lld in %.0f ms\n",
+                             static_cast<long long>(bucket),
+                             static_cast<long long>(arena_->kv_capacity), bk->capture_ms);
+            } catch (const c10::OutOfMemoryError& e) {
+                // 显存不够只是这个桶捕不了：其他桶照常，这个批大小走 eager。
+                graph_failed_buckets_.insert(bucket);
+                std::string msg = e.what();
+                msg = msg.substr(0, msg.find('\n'));
+                std::fprintf(stderr, "[graph] B=%lld capture 显存不足，该批大小回退 eager：%s\n",
+                             static_cast<long long>(bucket), msg.c_str());
+                return false;
+            } catch (const std::exception& e) {
+                disable_graph(e.what());
+                return false;
+            }
+        }
+
+        // 阶段 2：填输入、replay、取结果。
+        for (int64_t i = 0; i < B; ++i) sts[static_cast<size_t>(i)]->ids.push_back(tokens[static_cast<size_t>(i)]);
+        fill_graph_inputs(*bk, tokens, sts, row_of);
+        bk->tokens.copy_(bk->pin_tokens, /*non_blocking=*/true);
+        bk->positions.copy_(bk->pin_positions, /*non_blocking=*/true);
+        bk->ple_emb.copy_(bk->pin_emb, /*non_blocking=*/true);
+        bk->graph->replay();
+        ++bk->replays;
+        if (want_logits) {
+            auto lg = bk->out_logits.to(torch::kFloat32).to(torch::kCPU).contiguous();  // [bucket, V]
+            const int64_t V = lg.size(1);
+            const float* p = lg.data_ptr<float>();
+            logits_out->assign(static_cast<size_t>(B), {});
+            for (int64_t i = 0; i < B; ++i) {
+                const float* row = p + row_of[static_cast<size_t>(i)] * V;
+                (*logits_out)[static_cast<size_t>(i)].assign(row, row + V);
+            }
+        }
+        auto nx = bk->out_argmax.to(torch::kCPU);  // 本步唯一的同步点
+        const int64_t* np = nx.data_ptr<int64_t>();
+        next.resize(static_cast<size_t>(B));
+        for (int64_t i = 0; i < B; ++i) {
+            DecodeState& st = *sts[static_cast<size_t>(i)];
+            const int64_t t = tokens[static_cast<size_t>(i)];
+            next[static_cast<size_t>(i)] = np[row_of[static_cast<size_t>(i)]];
+            st.since_eos = (t == ple.eos) ? 0 : st.since_eos + 1;
+            st.position += 1;
+        }
+        return true;
+    }
+
+    void disable_graph(const std::string& why) {
+        graph_broken_ = true;
+        graphs_.reset();
+        arena_.reset();  // 已绑定的序列经自己的 shared_ptr 继续持有存储，eager 路径照常
+        std::fprintf(stderr, "[graph] CUDA Graph 捕获失败，已回退 eager：%s\n", why.c_str());
+    }
+
     // ---- embedding / 最终 logits ----
     // token id 向量（主机）-> 计算设备上的 [T] int64。
     Tensor ids_to_device(const std::vector<int64_t>& ids) {
@@ -1364,10 +1815,13 @@ struct Engine::Impl {
     }
 
     // 批处理 decode 的 embedding：B 个序列各 1 个 token -> [B, 1, hc*hidden]。
-    Tensor embed_tokens_batch(const std::vector<int64_t>& ids) {
-        const int64_t B = static_cast<int64_t>(ids.size());
-        auto h = embed_rows(ids_to_device(ids));
+    Tensor embed_tokens_batch(const Tensor& idt) {  // idt: [B] int64（计算设备上）
+        const int64_t B = idt.size(0);
+        auto h = embed_rows(idt);
         return h.reshape({B, 1, cfg.hidden_size}).repeat({1, 1, cfg.hc_count});
+    }
+    Tensor embed_tokens_batch(const std::vector<int64_t>& ids) {
+        return embed_tokens_batch(ids_to_device(ids));
     }
 
     Tensor final_logits(const Tensor& h) {
@@ -1380,17 +1834,18 @@ struct Engine::Impl {
         return tp.all_gather_last_dim(logits);  // [1, T, vocab]
     }
 
-    // 所有层走一遍。h: [B, T, hc*hidden]，positions: [B, T]，nids: [B, T, ngram_heads]
-    // 或未定义；状态在 s 上原地更新。step=true 时 T=1，kv_len 是本步最长的 KV 长度
-    // （= max(position)+1），调用方已保证 KV 容量足够。
-    Tensor run_layers(Tensor h, const Tensor& positions, const Tensor& nids, const StateRef& s,
-                      bool step, int64_t kv_len) {
+    // 所有层走一遍。h: [B, T, hc*hidden]，positions: [B, T]，ple_emb: [B, T, ple_embed_dim]
+    // （计算设备上，或未定义）；状态在 s 上原地更新。step=true 时 T=1，kv_len 是本步最长的
+    // KV 长度（= max(position)+1，调用方已保证容量足够）；attn_full_capacity=true 时 QSA 对
+    // K/V 全容量做 mask 注意力（批处理路径），否则按 kv_len narrow（单序列 step()）。
+    Tensor run_layers(Tensor h, const Tensor& positions, const Tensor& ple_emb,
+                      const StateRef& s, bool step, int64_t kv_len, bool attn_full_capacity = false) {
         // QWEN4_PROFILE_LAYERS=1：打印每层耗时（每层同步一次）。
         const bool timing = profile_layers() && device.is_cuda();
         for (int64_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            h = layer_forward(w.layers[static_cast<size_t>(l)], h, positions, nids, s, l, step,
-                              kv_len, timing);
+            h = layer_forward(w.layers[static_cast<size_t>(l)], h, positions, ple_emb, s, l, step,
+                              kv_len, timing, attn_full_capacity);
             if (timing) {
                 c10::cuda::device_synchronize();
                 std::fprintf(stderr, "[profile] layer %lld (%s%s) %.2f ms\n", static_cast<long long>(l),
@@ -1431,9 +1886,9 @@ struct Engine::Impl {
         auto h = embed_tokens(ids);
         debug_dump("emb", h);
         auto positions = positions_arange(T);
-        Tensor nids;
-        if (ple_layer >= 0) nids = compute_ngram_ids(ids);
-        h = run_layers(h, positions, nids, state_ref(scratch), /*step=*/false, T);
+        Tensor ple_emb;
+        if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids(ids));
+        h = run_layers(h, positions, ple_emb, state_ref(scratch), /*step=*/false, T);
         return final_logits(h);
     }
 
@@ -1453,13 +1908,13 @@ struct Engine::Impl {
         auto h = embed_tokens(ids);
         debug_dump("emb", h);
         auto positions = positions_arange(T);
-        Tensor nids;
-        if (ple_layer >= 0) nids = compute_ngram_ids(ids);
+        Tensor ple_emb;
+        if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids(ids));
         // QWEN4_TRACE_PREFILL=FILE：用 torch profiler 抓整段 prefill 的 Chrome trace。
         const char* trace_path = std::getenv("QWEN4_TRACE_PREFILL");
         std::optional<torch::autograd::profiler::RecordProfile> trace;
         if (trace_path != nullptr && *trace_path != '\0') trace.emplace(trace_path);
-        h = run_layers(h, positions, nids, state_ref(st), /*step=*/false, T);
+        h = run_layers(h, positions, ple_emb, state_ref(st), /*step=*/false, T);
         trace.reset();
         st.position = T;
         auto logits = final_logits(h);  // [1, T, vocab]
@@ -1477,9 +1932,9 @@ struct Engine::Impl {
         auto h = embed_tokens({token});
         debug_dump("emb", h);
         auto positions = positions_to_device({pos});
-        Tensor nids;
-        if (ple_layer >= 0) nids = compute_ngram_ids_last(st.ids, since_eos_prev);
-        h = run_layers(h, positions, nids, state_ref(st), /*step=*/true, pos + 1);
+        Tensor ple_emb;
+        if (ple_layer >= 0) ple_emb = ple_embed(compute_ngram_ids_last(st.ids, since_eos_prev));
+        h = run_layers(h, positions, ple_emb, state_ref(st), /*step=*/true, pos + 1);
         st.since_eos = (token == ple.eos) ? 0 : since_eos_prev + 1;
         st.position = pos + 1;
         auto logits = final_logits(h);  // [1, 1, vocab]
@@ -1503,12 +1958,13 @@ struct Engine::Impl {
         // 把这 B 个状态绑到一个 BatchState 的 [B, ...] 张量上（已绑定时零拷贝）。
         std::shared_ptr<BatchState> bs = acquire_batch(sts, kv_len);
 
-        Tensor nids;
-        if (ple_layer >= 0) nids = ngram_ids_last_batch(sts);
+        Tensor ple_emb;
+        if (ple_layer >= 0) ple_emb = ple_embed(ngram_ids_last_batch(sts));
         auto h = embed_tokens_batch(tokens);
         debug_dump("emb", h);
         auto positions = positions_to_device(pos);
-        h = run_layers(h, positions, nids, state_ref(*bs), /*step=*/true, kv_len);
+        h = run_layers(h, positions, ple_emb, state_ref(*bs), /*step=*/true, kv_len,
+                       /*attn_full_capacity=*/true);
         for (int64_t b = 0; b < B; ++b) {
             DecodeState& st = *sts[static_cast<size_t>(b)];
             const int64_t t = tokens[static_cast<size_t>(b)];
@@ -1523,6 +1979,12 @@ struct Engine::Impl {
         std::vector<DecodeState*> sts;
         sts.reserve(states.size());
         for (auto& s : states) sts.push_back(&s);
+        // CUDA Graph：已捕获的桶只做一次 replay；未启用 / 超过 arena 行数 / 捕获失败时
+        // 返回 false，走下面的 eager 路径。
+        if (graphs_) {
+            std::vector<int64_t> next;
+            if (step_batch_graph(tokens, sts, /*want_logits=*/false, next, nullptr)) return next;
+        }
         auto logits = step_batch(tokens, sts);  // [B, 1, vocab]
         // argmax 在 GPU 上做，只把 B 个 int64 拷回主机（本步唯一一次设备同步）。
         auto next = logits.select(1, 0).argmax(/*dim=*/-1).to(torch::kCPU);
@@ -1534,6 +1996,11 @@ struct Engine::Impl {
         std::vector<DecodeState*> sts;
         sts.reserve(states.size());
         for (auto& s : states) sts.push_back(&s);
+        if (graphs_) {
+            std::vector<int64_t> next;
+            std::vector<std::vector<float>> out;
+            if (step_batch_graph(tokens, sts, /*want_logits=*/true, next, &out)) return out;
+        }
         auto logits = step_batch(tokens, sts).select(1, 0).to(torch::kFloat32).to(torch::kCPU).contiguous();
         const int64_t B = logits.size(0), V = logits.size(1);
         std::vector<std::vector<float>> out(static_cast<size_t>(B));
@@ -1586,6 +2053,8 @@ std::string Engine::describe() const {
     os << "  index-check=" << impl_->index_tensors << " tensors, "
        << (impl_->index_bytes >> 20) << " MiB\n";
     os << "  device=" << impl_->opts.device << " eos=" << impl_->eos_token_id << "\n";
+    os << "  cuda-graph=" << (impl_->graphs_ ? "on" : "off") << " (batch decode, max batch "
+       << impl_->graph_rows_ << ")\n";
     if (impl_->tp_world > 1) {
         os << "  tp=" << impl_->tp_world << " rank=" << impl_->tp_rank << "/"
            << impl_->tp_world << " device=" << impl_->device.str()

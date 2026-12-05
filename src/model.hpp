@@ -62,6 +62,15 @@ struct Result {
 // forward_step）对已绑定的状态同样原地更新，两种用法可以交替。
 // 拷贝 DecodeState 会共享同一份存储（无论是否绑定），拷贝出的两个状态不能
 // 当作两个独立序列使用；需要新序列请用 create_state()。
+//
+// CUDA Graph（默认开启，QWEN4_CUDA_GRAPH=0 关闭）：开启时批处理 decode 被捕获成
+// CUDA Graph，解码状态改放在 Engine 长期持有的 arena（[max_rows, ...] 的 BatchState）
+// 里：每个参与过批处理的序列绑定到 arena 的某一行并保持不动，批处理成员变化时只把
+// 新加入的序列拷进空闲行（而不是整体重新拼接），之后按 B 分桶 replay。由此带来的
+// 约定：已绑定到 arena 的序列在离开批处理（不再被 forward_step_batch_* 调用）后，
+// 它的行可能被别的序列复用；此时再用 forward_step_batch_* 调用它会报错（数据已被
+// 覆盖）。序列仍在批处理里时用 forward_step / forward_prefill 原地更新没有问题。
+// 调度器的用法（序列结束即销毁 DecodeState）不触及这一约定。
 
 // 批处理解码状态：一次前向同时推进 B 个序列时使用的 [B, ...] 状态张量。
 // 由 forward_step_batch_argmax 按需创建，经 DecodeState::batch 共享持有；
@@ -90,6 +99,9 @@ struct DecodeState {
     // [1, ...] 视图；kv_capacity 等于 batch->kv_capacity。
     std::shared_ptr<BatchState> batch;
     int64_t slot = -1;
+    // 绑定代数：batch 是 CUDA Graph 的 arena 时，记录绑定时该行的分配代数，用来发现
+    // 「离开批处理后行已被别的序列复用」的状态（见上）。非 arena 绑定为 0。
+    int64_t bind_gen = 0;
 };
 
 class Engine {
