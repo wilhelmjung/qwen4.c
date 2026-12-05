@@ -213,12 +213,12 @@ public:
         if (!enabled()) return;
         auto f = t.to(torch::kFloat32).contiguous();
         if (comm_ != nullptr) {
-            c10::cuda::device_synchronize();
+            // NCCL 集合通信入队到当前 CUDA 流，后续 torch 算子在同一条流上天然有序；
+            // 这里不再 device_synchronize（每步 ~240 次同步既拖慢 eager，也让 CUDA Graph 无法捕获）。
             check(detail::NcclApi::instance().all_reduce(f.data_ptr(), f.data_ptr(), f.numel(),
                                                          detail::kNcclFloat32, detail::kNcclSum,
                                                          comm_),
                   "ncclAllReduce");
-            c10::cuda::device_synchronize();
         } else {
             store_all_reduce(f);
         }
@@ -233,11 +233,9 @@ public:
             const int64_t last = c.size(-1);
             const int64_t rows = c.numel() / last;
             auto out = torch::empty({world_, rows, last}, c.options());
-            c10::cuda::device_synchronize();
             check(detail::NcclApi::instance().all_gather(c.data_ptr(), out.data_ptr(),
                                                          c.numel(), dtype_code(c), comm_),
                   "ncclAllGather");
-            c10::cuda::device_synchronize();
             auto perm = out.permute({1, 0, 2}).contiguous();  // [rows, world, last]
             auto sizes = c.sizes().vec();
             sizes.back() = last * world_;
