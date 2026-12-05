@@ -16,7 +16,7 @@ docker run -d --name qwen4-serve --network host --gpus all --ipc=host --shm-size
     cd /work
     for r in \$(seq 0 $((TP - 1))); do
       RANK=\$r WORLD_SIZE=$TP LOCAL_RANK=\$r MASTER_ADDR=127.0.0.1 MASTER_PORT=29550 \
-        build/qwen4 --model /models/Qwen4-35B-A3B --tp $TP --device cuda --serve --host 127.0.0.1 --port $EPORT --max-batch $MAXB --max-context 131072 > /tmp/engine_\$r.log 2>&1 &
+        build/qwen4 --model /models/Qwen4-35B-A3B --tp $TP --device cuda --serve --host 127.0.0.1 --port $EPORT --max-batch $MAXB --max-context 131072 --prefill-chunk ${QWEN4_PREFILL_CHUNK:-2048} > /tmp/engine_\$r.log 2>&1 &
     done
     for i in \$(seq 1 150); do curl -sf -m 2 http://127.0.0.1:$EPORT/health >/dev/null 2>&1 && break; sleep 2; done
     exec python3 python/serve_proxy.py --model /models/Qwen4-35B-A3B --engine http://127.0.0.1:$EPORT --port $PPORT

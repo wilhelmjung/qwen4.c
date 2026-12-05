@@ -30,6 +30,7 @@ void usage() {
         "  --host ADDR            server bind address (default 0.0.0.0)\n"
         "  --max-batch N          max concurrent decode sequences (default 16)\n"
         "  --max-context N        max prompt+output tokens per request (default 131072)\n"
+        "  --prefill-chunk N      prefill chunk interleaved with decode (default 2048)\n"
         "  --inspect              load and validate weight index, print summary\n"
         "  --load                 actually load weights (prints load stats)\n"
         "  --tokens IDS           comma-separated prompt token ids\n"
@@ -145,6 +146,7 @@ int main(int argc, char** argv) {
     std::string serve_host = "0.0.0.0";
     int serve_max_batch = 0;      // <=0: 调度器默认
     int64_t serve_max_context = 0;
+    int64_t serve_prefill_chunk = 0;
     qwen4::EngineOptions opts;
 
     for (int i = 1; i < argc; ++i) {
@@ -170,6 +172,8 @@ int main(int argc, char** argv) {
             serve_max_batch = std::stoi(need("--max-batch"));
         } else if (arg == "--max-context") {
             serve_max_context = std::stoll(need("--max-context"));
+        } else if (arg == "--prefill-chunk") {
+            serve_prefill_chunk = std::stoll(need("--prefill-chunk"));
         } else if (arg == "--load") {
             load = true;
         } else if (arg == "--tokens") {
@@ -229,6 +233,7 @@ int main(int argc, char** argv) {
             sopts.port = serve_port;
             sopts.max_batch = serve_max_batch;
             sopts.max_context = serve_max_context;
+            sopts.prefill_chunk = serve_prefill_chunk;
             return qwen4::run_server(engine, sopts);
         }
         const bool has_prompt = !tokens.empty() || !tokens_file.empty();
