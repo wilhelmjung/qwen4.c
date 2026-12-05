@@ -1,5 +1,12 @@
 #include "ops.hpp"
 
+#include "moe_grouped.hpp"  // prefill 分组 MoE（padded batched GEMM）
+
+#if defined(QWEN4_ENABLE_MOE_DECODE_KERNEL)
+// decode MoE 自定义 kernel；只在链接了 src/kernels/moe_decode.cu 的 target 上启用。
+#include "kernels/moe_decode.cuh"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -192,6 +199,15 @@ torch::Tensor moe_forward(const torch::Tensor& x,
 
     torch::Tensor routed;
     if (N <= kMoeFastPathMaxTokens) {
+#if defined(QWEN4_ENABLE_MOE_DECODE_KERNEL)
+        if (qwen4::kernels::moe_decode_available() &&
+            qwen4::kernels::moe_decode_supported(x2, gate_up_w, down_w, topi, topv, top_k, inter, hidden)) {
+            // decode 快路径：直接读专家权重的 bf16 GEMV kernel（graph-safe），不 gather。
+            routed = qwen4::kernels::moe_decode_routed(x2, gate_up_w, down_w, topi, topv, top_k,
+                                                       inter, hidden);
+        } else
+#endif
+        {
         // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步。
         const int64_t K = N * top_k;
         auto idx = topi.reshape({K}).to(torch::kLong);                       // [K]
@@ -205,9 +221,17 @@ torch::Tensor moe_forward(const torch::Tensor& x,
         auto y = torch::bmm(act.unsqueeze(1), dn_sel.transpose(1, 2)).squeeze(1);  // [K, hidden]
         y = y.to(torch::kFloat32) * topv.reshape({K, 1});
         routed = y.view({N, top_k, hidden}).sum(/*dim=*/1);                 // [N, hidden]
+        }
     } else {
-        // prefill 分组路径：一次 bincount 同步得到各专家的 token 数，按专家排序后
+        // prefill：优先走分组 padded batched GEMM（moe_grouped.cpp）；条件不满足（CPU、非 bf16、
+        // N 过小）时回退逐专家循环：一次 bincount 同步得到各专家的 token 数，按专家排序后
         // 对连续切片做 bf16 GEMM，避免 256 次 nonzero GPU 同步。
+        bool grouped_used = false;
+        auto routed_g = qwen4::moe::grouped_prefill(x2, gate_up_w, down_w, topi, topv, top_k, inter,
+                                                    hidden, &grouped_used);
+        if (grouped_used) {
+            routed = routed_g;
+        } else {
         auto out_acc = torch::zeros({N, hidden}, topv.options());
         auto flat = topi.reshape({-1}).to(torch::kLong);                       // [N*top_k]
         auto counts = torch::bincount(flat, /*weights=*/{}, /*minlength=*/num_experts)
@@ -232,6 +256,7 @@ torch::Tensor moe_forward(const torch::Tensor& x,
             off += n;
         }
         routed = out_acc;
+        }
     }
 
     auto out = routed + sgate * shared.to(torch::kFloat32);

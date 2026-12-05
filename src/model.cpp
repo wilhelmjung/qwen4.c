@@ -21,7 +21,8 @@
 //     QSA 对全容量 K/V 做 mask 注意力，argmax 在图内算、replay 后只拷回 B 个 int64。
 //     QWEN4_CUDA_GRAPH=0 关闭，回到逐算子 eager 路径（A/B 对照）。
 //   * T <= indexer_budget 时 QSA indexer 会选中全部因果 token，等价于全因果
-//     注意力，因此小 T 直接走全因果；长上下文 indexer 见 TODO。
+//     注意力，因此小 T 直接走全因果；T > indexer_budget 时走 indexer 选块 + 稀疏
+//     注意力（见 qsa_indexer.hpp；QWEN4_QSA_DENSE=1 强制全因果作对照）。
 //   * 分块 prefill（Engine::forward_prefill_chunk）：一块 T 个 token 续接到已处理的
 //     seq_offset 个 token 之后。step=false 的路径按 seq_offset 区分：0 = 从空状态整段
 //     prefill（与原来完全相同），>0 = causal conv 用 state 里的历史左填充、GDN 以
@@ -52,6 +53,7 @@
 
 #include "graph.hpp"
 #include "ops.hpp"
+#include "qsa_indexer.hpp"
 #include "tp.hpp"
 
 namespace qwen4 {
@@ -303,12 +305,15 @@ struct StateRef {
     std::vector<Tensor>* gdn_conv;
     std::vector<Tensor>* qsa_k;
     std::vector<Tensor>* qsa_v;
+    std::vector<Tensor>* qsa_ckpt;
+    std::vector<Tensor>* qsa_itail;
     Tensor* ple_conv;
 };
 
 template <class S>
 StateRef state_ref(S& s) {
-    return {&s.gdn_state, &s.gdn_conv, &s.qsa_k, &s.qsa_v, &s.ple_conv};
+    return {&s.gdn_state, &s.gdn_conv, &s.qsa_k, &s.qsa_v, &s.qsa_ckpt, &s.qsa_itail,
+            &s.ple_conv};
 }
 
 // 调试：QWEN4_DUMP_DIR 设置时把中间张量落盘（name.f32 + name.shape）。
@@ -337,8 +342,13 @@ void debug_dump(const std::string& name, const Tensor& t) {
     }
 }
 
-void debug_dump_i64(const std::string& name, const Tensor& t) {
-    const std::string base = dump_base(name);
+// env 指定目录环境变量（默认 QWEN4_DUMP_DIR；QWEN4_QSA_DUMP_IDX 只落盘索引）。
+void debug_dump_i64(const std::string& name, const Tensor& t, const char* env = "QWEN4_DUMP_DIR") {
+    std::string base;
+    if (const char* dir = std::getenv(env); dir != nullptr && *dir != '\0') {
+        base = std::string(dir) + "/" + name;
+        if (g_tp_world > 1) base += ".r" + std::to_string(g_tp_rank);
+    }
     if (base.empty()) return;
     auto c = t.to(torch::kCPU).to(torch::kInt64).contiguous();
     {
@@ -472,9 +482,15 @@ struct Engine::Impl {
     //   QWEN4_GDN_CHUNK      chunk 大小（默认 64）
     //   QWEN4_GDN_CHUNK_MIN  分块的最小序列长度（默认 128；0 = 除 T=1 外全部走分块）
     //   QWEN4_GDN_RECURRENT=1  强制全部走递推（A/B 对照）
-    int64_t gdn_chunk = 64;
+    int64_t gdn_chunk = 256;  // 64K 下 64 的串行循环 launch 开销占 65%，256 省 ~25%；融合 kernel 后再调回
     int64_t gdn_chunk_min = 128;
     bool gdn_force_recurrent = false;
+
+    // QSA indexer：T > budget 时只对 indexer 选中的压缩块做注意力（见 qsa_indexer.hpp）。
+    // QWEN4_QSA_DENSE=1 强制全因果（A/B 对照）；QWEN4_QSA_DUMP_IDX=DIR 把每层选出的
+    // token 索引落盘（idx_l<layer>.i64 / .shape），用于与 reference 的索引比对。
+    qsa::IndexerConfig icfg;
+    bool qsa_force_dense = false;
 
     // ---- CUDA Graph（批处理 decode）----
     // 每步 decode 的 CPU 侧 launch 开销主导耗时（算子数与 B 无关），把一步前向捕获成
@@ -523,6 +539,14 @@ struct Engine::Impl {
             if (n >= 0) gdn_chunk_min = n;
         }
         gdn_force_recurrent = std::getenv("QWEN4_GDN_RECURRENT") != nullptr;
+        icfg.n_heads = cfg.indexer_n_heads;
+        icfg.head_dim = cfg.indexer_head_dim;
+        icfg.budget = cfg.indexer_budget;
+        icfg.compress = cfg.indexer_compress_ratio;
+        icfg.rope_dim = cfg.rotary_dim();
+        icfg.rope_theta = cfg.rope_theta;
+        icfg.eps = cfg.rms_norm_eps;
+        qsa_force_dense = std::getenv("QWEN4_QSA_DENSE") != nullptr;
         validate();
         if (const char* cs = std::getenv("QWEN4_CUDA_GRAPH_MAX_BATCH")) {
             const int64_t n = std::atoll(cs);
@@ -1228,9 +1252,9 @@ struct Engine::Impl {
     // prefill（K/V 写到 [0,T)，全因果）；seq_offset>0 是分块 prefill 的一块（K/V 追加到
     // [seq_offset, seq_offset+T)，本块 query 看得见 cache[:seq_offset+T]，因果只在块内）。
     // step=true：B 个序列各追加 1 个 KV（按各自 position 写入）。
-    // TODO(qsa-indexer): T > indexer_budget 时需要 indexer 选 top-k 压缩块。
-    // 当前 prefill 与 decode 都按全因果处理（T <= budget 时与 reference 等价）；
-    // 长上下文下这是已知近似，indexer 的压缩 KV cache 尚未实现。
+    // 稀疏路径（见 qsa_indexer.hpp）：step 时 KV 长度（图模式按容量）> indexer_budget，
+    // prefill 时 seq_offset + T > indexer_budget，由 indexer 选出 budget 个 token + 尾部，
+    // 只对这些 K/V 做注意力；否则走下面的全因果路径（T <= budget 时二者等价）。
     Tensor qsa_forward(const LayerWeights& lw, const Tensor& x, const Tensor& positions,
                        const StateRef& s, int64_t li, bool step, int64_t kv_len,
                        bool attn_full_capacity, int64_t seq_offset) {
@@ -1261,6 +1285,7 @@ struct Engine::Impl {
         Tensor o;
         auto& kc = (*s.qsa_k)[static_cast<size_t>(li)];
         auto& vc = (*s.qsa_v)[static_cast<size_t>(li)];
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
         if (step) {
             // 序列 b 的 K/V 写到 (b, :, position_b, :)：一次 scatter 覆盖全部 B 行。
             TORCH_CHECK(T == 1, "qsa_forward: step 需要 T=1");
@@ -1273,16 +1298,31 @@ struct Engine::Impl {
             // 全容量算；eager 批路径也走同一条，使 QWEN4_CUDA_GRAPH=0/1 的结果逐位一致（math
             // backend 的 softmax 归约长度不同会差 1 个 bf16 ulp），A/B 只差 launch 开销。
             // 单序列 step() 保持原样：按 kv_len narrow、不加 mask。
-            const int64_t attn_len = attn_full_capacity ? kc.size(2) : kv_len;
-            o = qsa_attention_decode(q, kc, vc, positions, attn_len,
-                                     1.0 / std::sqrt(static_cast<double>(D)),
-                                     /*mask_always=*/attn_full_capacity);
+            // 稀疏路径同理：图模式按容量决定是否稀疏（图按容量桶捕获，扩容后重捕）。
+            const bool sparse =
+                !qsa_force_dense && (attn_full_capacity ? kc.size(2) : kv_len) > icfg.budget;
+            if (sparse) {
+                const int64_t n_blocks = (attn_full_capacity ? kc.size(2) : kv_len) / icfg.compress;
+                auto sidx = qsa_indexer_select(lw, x, positions, s, li, positions.view({B}),
+                                               n_blocks, -1);
+                o = qsa::sparse_attention_decode(q, kc, vc, sidx, scale);
+            } else {
+                const int64_t attn_len = attn_full_capacity ? kc.size(2) : kv_len;
+                o = qsa_attention_decode(q, kc, vc, positions, attn_len, scale,
+                                         /*mask_always=*/attn_full_capacity);
+            }
         } else {
             TORCH_CHECK(seq_offset + T <= kc.size(2), "qsa_forward: KV 容量不足（需在调用前扩容）");
             kc.narrow(2, seq_offset, T).copy_(k);
             vc.narrow(2, seq_offset, T).copy_(v);
-            const double scale = 1.0 / std::sqrt(static_cast<double>(D));
-            if (seq_offset == 0) {
+            if (!qsa_force_dense && seq_offset + T > icfg.budget) {
+                auto i64 = torch::TensorOptions().dtype(torch::kLong).device(x.device());
+                auto seq_lens = torch::full({B}, seq_offset, i64);
+                auto sidx = qsa_indexer_select(lw, x, positions, s, li, seq_lens,
+                                               (seq_offset + T) / icfg.compress, seq_offset);
+                o = qsa::sparse_attention_prefill(q, kc, vc, sidx, scale, icfg.compress,
+                                                  (kc.size(2) + icfg.compress - 1) / icfg.compress);
+            } else if (seq_offset == 0) {
                 o = qsa_attention_chunked(q, k, v, scale, kQsaChunkSize);
             } else if (T == 1) {
                 // 单 token 的块就是 decode：走与 step() 相同的无 mask flash 路径，逐位一致。
@@ -1298,6 +1338,22 @@ struct Engine::Impl {
         auto out = linear_fwd_out(o, lw.o_proj);
         tp.all_reduce_sum(out);
         return out.to(x.scalar_type());
+    }
+
+    // QSA indexer：对本块的 query 选出可见的 token 下标 [B, T, budget + compress - 1]
+    // （-1 = 无效），同时原地更新该层的压缩块 / tail 状态。x 是注意力块的输入（与
+    // reference 的 indexer 调用一致）；seq_lens 是每个序列在本块之前已处理的 token 数。
+    Tensor qsa_indexer_select(const LayerWeights& lw, const Tensor& x, const Tensor& positions,
+                              const StateRef& s, int64_t li, const Tensor& seq_lens,
+                              int64_t n_blocks, int64_t first_seq_len) {
+        const size_t i = static_cast<size_t>(li);
+        qsa::IndexerState st{(*s.qsa_ckpt)[i], (*s.qsa_itail)[i]};
+        qsa::IndexerWeights iw{lw.indexer_qk, lw.indexer_q_norm, lw.indexer_k_norm};
+        auto sidx = qsa::indexer_forward(icfg, iw, x, positions, seq_lens, st, n_blocks,
+                                         first_seq_len);
+        debug_dump_i64("idx_l" + std::to_string(li) + "_p" + std::to_string(first_seq_len),
+                       sidx, "QWEN4_QSA_DUMP_IDX");
+        return sidx;
     }
 
     // ---- DecoderLayer ----
@@ -1367,6 +1423,8 @@ struct Engine::Impl {
         st.gdn_conv.resize(n);
         st.qsa_k.resize(n);
         st.qsa_v.resize(n);
+        st.qsa_ckpt.resize(n);
+        st.qsa_itail.resize(n);
         for (int64_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const size_t i = static_cast<size_t>(l);
             if (cfg.is_linear_layer(l)) {
@@ -1375,6 +1433,9 @@ struct Engine::Impl {
             } else {
                 st.qsa_k[i] = torch::zeros({1, Hk, 0, D}, bf16);
                 st.qsa_v[i] = torch::zeros({1, Hk, 0, D}, bf16);
+                auto ix = alloc_indexer(1, 0);
+                st.qsa_ckpt[i] = ix.blocks;
+                st.qsa_itail[i] = ix.tail;
             }
         }
         if (ple_layer >= 0) {
@@ -1383,12 +1444,22 @@ struct Engine::Impl {
         return st;
     }
 
+    // QSA indexer 状态：压缩块容量与 KV 容量同步（kv_capacity / compress 个块）。
+    qsa::IndexerState alloc_indexer(int64_t B, int64_t kv_capacity) const {
+        return qsa::alloc_state(icfg, B, qsa::blocks_capacity(kv_capacity, icfg), device);
+    }
+
     void reset_state(DecodeState& st) {
         for (auto& t : st.gdn_state) {
             if (t.defined()) t.zero_();
         }
         for (auto& t : st.gdn_conv) {
             if (t.defined()) t.zero_();
+        }
+        for (auto* v : {&st.qsa_ckpt, &st.qsa_itail}) {
+            for (auto& t : *v) {
+                if (t.defined()) t.zero_();
+            }
         }
         if (st.ple_conv.defined()) st.ple_conv.zero_();
         st.position = 0;
@@ -1425,6 +1496,12 @@ struct Engine::Impl {
             }
             st.qsa_k[i] = nk;
             st.qsa_v[i] = nv;
+            auto ix = alloc_indexer(1, new_cap);
+            if (st.qsa_ckpt[i].defined() && st.kv_capacity > 0) {
+                const int64_t have = qsa::blocks_capacity(st.kv_capacity, icfg);
+                ix.blocks.narrow(1, 0, have).copy_(st.qsa_ckpt[i].narrow(1, 0, have));
+            }
+            st.qsa_ckpt[i] = ix.blocks;  // tail 形状固定，保留
         }
         st.kv_capacity = new_cap;
     }
@@ -1437,6 +1514,8 @@ struct Engine::Impl {
             if (bs->gdn_conv[i].defined()) st.gdn_conv[i] = bs->gdn_conv[i].narrow(0, slot, 1);
             if (bs->qsa_k[i].defined()) st.qsa_k[i] = bs->qsa_k[i].narrow(0, slot, 1);
             if (bs->qsa_v[i].defined()) st.qsa_v[i] = bs->qsa_v[i].narrow(0, slot, 1);
+            if (bs->qsa_ckpt[i].defined()) st.qsa_ckpt[i] = bs->qsa_ckpt[i].narrow(0, slot, 1);
+            if (bs->qsa_itail[i].defined()) st.qsa_itail[i] = bs->qsa_itail[i].narrow(0, slot, 1);
         }
         if (bs->ple_conv.defined()) st.ple_conv = bs->ple_conv.narrow(0, slot, 1);
         st.batch = bs;
@@ -1448,7 +1527,8 @@ struct Engine::Impl {
     // 脱离批处理：把行视图复制成自有存储的单序列状态（标量字段不变）。
     DecodeState materialize(const DecodeState& st) {
         DecodeState out = st;
-        for (auto* v : {&out.gdn_state, &out.gdn_conv, &out.qsa_k, &out.qsa_v}) {
+        for (auto* v : {&out.gdn_state, &out.gdn_conv, &out.qsa_k, &out.qsa_v, &out.qsa_ckpt,
+                        &out.qsa_itail}) {
             for (auto& t : *v) {
                 if (t.defined()) t = t.clone();
             }
@@ -1483,11 +1563,14 @@ struct Engine::Impl {
         const size_t L = w.layers.size();
         nb->qsa_k.resize(L);
         nb->qsa_v.resize(L);
+        nb->qsa_ckpt.resize(L);
+        nb->qsa_itail.resize(L);
 
         if (bound) {
             nb->gdn_state = bs->gdn_state;  // Tensor 句柄共享存储
             nb->gdn_conv = bs->gdn_conv;
             nb->ple_conv = bs->ple_conv;
+            nb->qsa_itail = bs->qsa_itail;  // tail 形状固定，共享存储
             nb->kv_capacity = std::max<int64_t>(kv_need, std::max<int64_t>(256, bs->kv_capacity * 2));
             for (size_t i = 0; i < L; ++i) {
                 if (!bs->qsa_k[i].defined()) continue;
@@ -1495,19 +1578,25 @@ struct Engine::Impl {
                 nb->qsa_v[i] = torch::zeros({n, Hk, nb->kv_capacity, D}, bf16);
                 nb->qsa_k[i].narrow(2, 0, bs->kv_capacity).copy_(bs->qsa_k[i]);
                 nb->qsa_v[i].narrow(2, 0, bs->kv_capacity).copy_(bs->qsa_v[i]);
+                auto ix = alloc_indexer(n, nb->kv_capacity);
+                const int64_t have = qsa::blocks_capacity(bs->kv_capacity, icfg);
+                ix.blocks.narrow(1, 0, have).copy_(bs->qsa_ckpt[i].narrow(1, 0, have));
+                nb->qsa_ckpt[i] = ix.blocks;
             }
         } else {
             nb->kv_capacity = std::max<int64_t>(kv_need, 256);
             for (const auto* st : sts) nb->kv_capacity = std::max(nb->kv_capacity, st->kv_capacity);
             nb->gdn_state.resize(L);
             nb->gdn_conv.resize(L);
-            std::vector<Tensor> ss, cc;
+            std::vector<Tensor> ss, cc, tt;
             for (size_t i = 0; i < L; ++i) {
                 ss.clear();
                 cc.clear();
+                tt.clear();
                 for (const auto* st : sts) {
                     ss.push_back(st->gdn_state[i]);
                     cc.push_back(st->gdn_conv[i]);
+                    tt.push_back(st->qsa_itail[i]);
                 }
                 if (ss[0].defined()) {
                     // GDN 层：state / conv 历史形状固定，一次 cat 拼成 [B, ...]。
@@ -1517,6 +1606,9 @@ struct Engine::Impl {
                     // QSA 层：各序列的 KV 容量可能不同，按最大容量分配后逐行拷入。
                     nb->qsa_k[i] = torch::zeros({n, Hk, nb->kv_capacity, D}, bf16);
                     nb->qsa_v[i] = torch::zeros({n, Hk, nb->kv_capacity, D}, bf16);
+                    auto ix = alloc_indexer(n, nb->kv_capacity);
+                    nb->qsa_ckpt[i] = ix.blocks;
+                    nb->qsa_itail[i] = torch::cat(tt, /*dim=*/0);
                     for (int64_t b = 0; b < n; ++b) {
                         const DecodeState& st = *sts[static_cast<size_t>(b)];
                         if (!st.qsa_k[i].defined()) continue;
@@ -1525,6 +1617,10 @@ struct Engine::Impl {
                             .copy_(st.qsa_k[i].narrow(2, 0, have));
                         nb->qsa_v[i].narrow(0, b, 1).narrow(2, 0, have)
                             .copy_(st.qsa_v[i].narrow(2, 0, have));
+                        const int64_t haveb = std::min<int64_t>(st.qsa_ckpt[i].size(1) - 1,
+                                                                qsa::blocks_capacity(nb->kv_capacity, icfg));
+                        nb->qsa_ckpt[i].narrow(0, b, 1).narrow(1, 0, haveb)
+                            .copy_(st.qsa_ckpt[i].narrow(1, 0, haveb));
                     }
                 }
             }
@@ -1581,6 +1677,8 @@ struct Engine::Impl {
         bs->gdn_conv.resize(L);
         bs->qsa_k.resize(L);
         bs->qsa_v.resize(L);
+        bs->qsa_ckpt.resize(L);
+        bs->qsa_itail.resize(L);
         for (size_t i = 0; i < L; ++i) {
             if (w.layers[i].is_linear) {
                 bs->gdn_state[i] = torch::zeros({rows, Hv, Dk, Dv}, f32);
@@ -1588,6 +1686,9 @@ struct Engine::Impl {
             } else {
                 bs->qsa_k[i] = torch::zeros({rows, Hk, cap, D}, bf16);
                 bs->qsa_v[i] = torch::zeros({rows, Hk, cap, D}, bf16);
+                auto ix = alloc_indexer(rows, cap);
+                bs->qsa_ckpt[i] = ix.blocks;
+                bs->qsa_itail[i] = ix.tail;
             }
         }
         if (ple_layer >= 0) {
@@ -1609,10 +1710,13 @@ struct Engine::Impl {
                 nb->gdn_state = arena_->gdn_state;  // Tensor 句柄共享存储
                 nb->gdn_conv = arena_->gdn_conv;
                 nb->ple_conv = arena_->ple_conv;
+                nb->qsa_itail = arena_->qsa_itail;
                 for (size_t i = 0; i < nb->qsa_k.size(); ++i) {
                     if (!nb->qsa_k[i].defined()) continue;
                     nb->qsa_k[i].narrow(2, 0, old_cap).copy_(arena_->qsa_k[i]);
                     nb->qsa_v[i].narrow(2, 0, old_cap).copy_(arena_->qsa_v[i]);
+                    const int64_t have = qsa::blocks_capacity(old_cap, icfg);
+                    nb->qsa_ckpt[i].narrow(1, 0, have).copy_(arena_->qsa_ckpt[i].narrow(1, 0, have));
                 }
             }
         } catch (const c10::OutOfMemoryError& e) {
@@ -1643,6 +1747,11 @@ struct Engine::Impl {
             const int64_t have = std::min<int64_t>(st.qsa_k[i].size(2), bs.kv_capacity);
             bs.qsa_k[i].narrow(0, r, 1).narrow(2, 0, have).copy_(st.qsa_k[i].narrow(2, 0, have));
             bs.qsa_v[i].narrow(0, r, 1).narrow(2, 0, have).copy_(st.qsa_v[i].narrow(2, 0, have));
+            const int64_t haveb = std::min<int64_t>(st.qsa_ckpt[i].size(1) - 1,
+                                                    qsa::blocks_capacity(bs.kv_capacity, icfg));
+            bs.qsa_ckpt[i].narrow(0, r, 1).narrow(1, 0, haveb)
+                .copy_(st.qsa_ckpt[i].narrow(1, 0, haveb));
+            bs.qsa_itail[i].narrow(0, r, 1).copy_(st.qsa_itail[i]);
         }
         if (bs.ple_conv.defined()) bs.ple_conv.narrow(0, r, 1).copy_(st.ple_conv);
     }
@@ -1749,6 +1858,8 @@ struct Engine::Impl {
         views(bs.gdn_conv, rows.gdn_conv);
         views(bs.qsa_k, rows.qsa_k);
         views(bs.qsa_v, rows.qsa_v);
+        views(bs.qsa_ckpt, rows.qsa_ckpt);
+        views(bs.qsa_itail, rows.qsa_itail);
         rows.ple_conv = bs.ple_conv.defined() ? bs.ple_conv.narrow(0, 0, B) : Tensor();
         auto h = embed_tokens_batch(tokens);
         h = run_layers(h, positions.view({B, 1}), ple_emb, state_ref(rows), /*step=*/true,

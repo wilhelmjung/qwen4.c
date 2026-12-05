@@ -45,7 +45,9 @@ struct Result {
 //   * GDN 每层持有 recurrent state S [B, Hv, Dk, Dv] fp32（TP=1 时 2 MiB/层）
 //     和 causal conv 历史 [B, (K-1)*dilation, conv_dim]（K=4, dilation=1）。
 //   * QSA 每层持有 KV cache [B, Hk, capacity, D] bf16，按需倍增扩容；
-//     capacity 是已分配长度，实际有效长度等于 position。
+//     capacity 是已分配长度，实际有效长度等于 position。超过 indexer_budget 时
+//     QSA 只对 indexer 选中的 budget 个 token + 尾部做注意力，indexer 的压缩块
+//     key / tail 另存在 qsa_ckpt / qsa_itail（容量随 KV 容量 = capacity/4）。
 //   * PLE（层 2）持有 dilated conv 历史 [B, (K-1)*dilation, hc*hidden]
 //     （K=4, dilation=ngram_size=3）。
 //   * position 是已处理 token 数，也是下一个 token 的 RoPE 位置。
@@ -80,6 +82,9 @@ struct BatchState {
     std::vector<torch::Tensor> gdn_conv;   // 30 × [B, (K-1)*dilation, conv_dim] bf16
     std::vector<torch::Tensor> qsa_k;      // 10 × [B, Hk, capacity, D] bf16
     std::vector<torch::Tensor> qsa_v;      // 10 × [B, Hk, capacity, D] bf16
+    // QSA indexer 状态（见 qsa_indexer.hpp）：压缩块 key 与未凑满一块的 tail。
+    std::vector<torch::Tensor> qsa_ckpt;   // 10 × [B, capacity/4 + 1, 128] bf16（末列垃圾桶）
+    std::vector<torch::Tensor> qsa_itail;  // 10 × [B, 4, 128 + 2*rope_dim] bf16
     torch::Tensor ple_conv;                // [B, (K-1)*dilation, hc*hidden] bf16
     int64_t size = 0;                      // B
     int64_t kv_capacity = 0;               // 所有行共用的 KV cache 长度
@@ -90,6 +95,10 @@ struct DecodeState {
     std::vector<torch::Tensor> gdn_conv;   // 30 × [B, (K-1)*dilation, conv_dim] bf16
     std::vector<torch::Tensor> qsa_k;      // 10 × [B, Hk, capacity, D] bf16
     std::vector<torch::Tensor> qsa_v;      // 10 × [B, Hk, capacity, D] bf16
+    // QSA indexer 状态（见 qsa_indexer.hpp）：长上下文（> indexer_budget）时 QSA 只对
+    // indexer 选中的压缩块做注意力，这两组张量保存压缩块 key 与 tail。
+    std::vector<torch::Tensor> qsa_ckpt;   // 10 × [B, capacity/4 + 1, 128] bf16（末列垃圾桶）
+    std::vector<torch::Tensor> qsa_itail;  // 10 × [B, 4, 128 + 2*rope_dim] bf16
     torch::Tensor ple_conv;                // [B, (K-1)*dilation, hc*hidden] bf16
     int64_t position = 0;                  // 已处理 token 数
     int64_t kv_capacity = 0;               // QSA KV cache 已分配长度
