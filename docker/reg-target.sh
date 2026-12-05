@@ -8,7 +8,7 @@ PID=$(docker inspect -f '{{.State.Pid}}' qwen4-serve)
 TICKS=$(awk '{print $22}' /proc/$PID/stat)
 BOOT=$(cat /proc/sys/kernel/random/boot_id)
 EXP=$(( $(date +%s) + 21600 ))
-BUILD=$(sha256sum /root/qwen4.c/build/qwen4 | cut -d' ' -f1)
+BUILD=$(docker exec qwen4-build sha256sum /work/build/qwen4 | cut -d' ' -f1)  # xlease 用户读不了 /root，经容器取
 RSHA=$(printf '%s' "$RECIPE" | sha256sum | cut -d' ' -f1)
 cat > /root/rsi-eval/targets/$PORT.json <<EOT
 {"project":"qwen4-a800","instance_id":"$INST","lease_id":"manual-$INST","lease_source":"manual",
