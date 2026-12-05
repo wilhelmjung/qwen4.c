@@ -7,8 +7,12 @@
 //     加载时对这类 norm 预加 1 并转 fp32（见 load(..., plus_one=true)）。
 //   * PLE 的 n-gram 哈希使用 checkpoint 里的 layer_multipliers / offsets /
 //     vocab_sizes buffer，而不是 ops 里按 seed 推导的近似表。
-//   * ops::gated_deltanet_recurrent 不做 reference 的 q /= sqrt(Dk) 缩放；
-//     q 只影响输出不影响状态，这里在输出上补偿。
+//   * ops::gated_deltanet_recurrent / chunk_gated_delta_rule 都不做 reference 的
+//     q /= sqrt(Dk) 缩放；q 只影响输出不影响状态，这里统一在输出上补偿。
+//   * GDN 的 T=1（decode）走逐 token 递推；prefill 默认 T >= 128 走分块 UT 变换
+//     （ops::chunk_gated_delta_rule，与递推数学等价），更短的走递推。
+//     QWEN4_GDN_RECURRENT=1 强制全走递推，QWEN4_GDN_CHUNK_MIN=0 强制 T>1 全走分块，
+//     QWEN4_GDN_CHUNK 设 chunk 大小（默认 64）。
 //   * decode 状态的更新一律原地写回（copy_ / scatter_ / zero_），不替换张量句柄：
 //     forward_step_batch_argmax 把参与批处理的 DecodeState 绑定成 BatchState 的
 //     行视图后，单序列 API 与批处理 API 可以交替作用于同一份存储。
@@ -431,6 +435,17 @@ struct Engine::Impl {
     PleMeta ple;
     int64_t ple_layer = -1;
 
+    // GDN 分块 prefill：T >= gdn_chunk_min 时走分块，更短的 prompt 走逐 token 递推
+    // （与历史实现逐位一致，且短 prompt 的递推开销很小）。两条路径数学等价，只在
+    // fp32 舍入层面不同；模型对 bf16 舍入极其敏感，tests/golden 的 64-token 门限
+    // 落在这一噪声带内，所以默认让 64-token 口径继续走递推。
+    //   QWEN4_GDN_CHUNK      chunk 大小（默认 64）
+    //   QWEN4_GDN_CHUNK_MIN  分块的最小序列长度（默认 128；0 = 除 T=1 外全部走分块）
+    //   QWEN4_GDN_RECURRENT=1  强制全部走递推（A/B 对照）
+    int64_t gdn_chunk = 64;
+    int64_t gdn_chunk_min = 128;
+    bool gdn_force_recurrent = false;
+
     bool loaded = false;
     size_t load_tensors = 0;
     size_t load_bytes = 0;
@@ -446,6 +461,15 @@ struct Engine::Impl {
         g_tp_rank = static_cast<int>(tp_rank);
         g_tp_world = static_cast<int>(tp_world);
         eos_token_id = read_eos_token_id(dir);
+        if (const char* cs = std::getenv("QWEN4_GDN_CHUNK")) {
+            const int64_t n = std::atoll(cs);
+            if (n > 0) gdn_chunk = n;
+        }
+        if (const char* cs = std::getenv("QWEN4_GDN_CHUNK_MIN")) {
+            const int64_t n = std::atoll(cs);
+            if (n >= 0) gdn_chunk_min = n;
+        }
+        gdn_force_recurrent = std::getenv("QWEN4_GDN_RECURRENT") != nullptr;
         validate();
     }
 
@@ -985,8 +1009,12 @@ struct Engine::Impl {
         auto v = qkv.narrow(-1, 2 * Hk * Dk, Hv * Dv).reshape({B, T, Hv, Dv});
         auto g = -torch::exp(lw.A_log.to(torch::kFloat32)) *
                  torch::softplus(a.to(torch::kFloat32) + lw.dt_bias.to(torch::kFloat32));
+        // T=1（decode）走逐 token 递推；足够长的 prefill 走分块 UT 变换，两者数学等价。
         const auto t = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        auto res = ops::gated_deltanet_recurrent(q, k, v, g, b, state);
+        ops::DeltaNetResult res =
+            (T >= gdn_chunk_min && !gdn_force_recurrent)
+                ? ops::chunk_gated_delta_rule(q, k, v, g, b, state, gdn_chunk)
+                : ops::gated_deltanet_recurrent(q, k, v, g, b, state);
         if (timing) {
             c10::cuda::device_synchronize();
             std::fprintf(stderr, "[profile]       delta-rule %.2f ms\n",

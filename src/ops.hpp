@@ -115,6 +115,26 @@ DeltaNetResult gated_deltanet_recurrent(const torch::Tensor& q,
                                         const torch::Tensor& state,
                                         double eps = 1e-6);
 
+// ===========================================================================
+// 6b. Gated DeltaNet 分块形式（prefill 用）
+//     与 gated_deltanet_recurrent 数学等价，输入/输出约定完全相同（q 同样不做
+//     1/sqrt(Dk) 缩放），但沿序列按 chunk_size 切块：chunk 内用因果 UT 变换
+//     一次解出 delta rule 的修正量 u = T @ (beta*v)，其中
+//     T = (I - tril(diag(beta) K K^T))^{-1} 为单位下三角求逆；chunk 之间按
+//     累积衰减 g 的 cumsum 只做 T/chunk_size 次状态递推，算子数从 O(T) 降到
+//     O(T/chunk_size)。
+//     序列长度不是 chunk_size 整数倍时右侧补零（beta=0, g=0，不改变结果）。
+//     initial_state 为未定义张量时按全零处理。
+//     对应 modeling_qwen4_moe.py 的 torch_chunk_gated_delta_rule。
+// ===========================================================================
+DeltaNetResult chunk_gated_delta_rule(const torch::Tensor& q,
+                                      const torch::Tensor& k,
+                                      const torch::Tensor& v,
+                                      const torch::Tensor& g,
+                                      const torch::Tensor& beta,
+                                      const torch::Tensor& initial_state,
+                                      int64_t chunk_size = 64,
+                                      double eps = 1e-6);
 
 // ===========================================================================
 // 7. PLE / Engram（层 2 的 n-gram 嵌入注入）

@@ -335,6 +335,127 @@ DeltaNetResult gated_deltanet_recurrent(const torch::Tensor& q,
 }
 
 // ===========================================================================
+// 6b. Gated DeltaNet 分块形式
+//    记 chunk 内累积对数衰减 cum_i = sum_{t<=i} g_t，则
+//      pairwise[i,j] = exp(cum_i - cum_j)  (i >= j，否则 0)
+//      ut[i,j]        = beta_i (k_i . k_j) pairwise[i,j]
+//    delta rule 在 chunk 内可写成 u = (I - ut)^{-1} (beta v) 的 UT 变换，
+//    对单位下三角做一次 solve_triangular 即得 u 与 k_cum = (I - ut)^{-1} (beta k exp(cum))。
+//    跨 chunk 递推（S 为进入 chunk 时的状态）：
+//      v_new = u - k_cum @ S
+//      out   = (q exp(cum)) @ S + ((q k^T) pairwise) @ v_new
+//      S     <- S exp(cum_last) + (k exp(cum_last - cum))^T @ v_new
+//    与逐 token 递推逐项对应，只是把 O(C) 次串行更新折叠成 3 次 bmm。
+// ===========================================================================
+DeltaNetResult chunk_gated_delta_rule(const torch::Tensor& q,
+                                      const torch::Tensor& k,
+                                      const torch::Tensor& v,
+                                      const torch::Tensor& g,
+                                      const torch::Tensor& beta,
+                                      const torch::Tensor& initial_state,
+                                      int64_t chunk_size,
+                                      double eps) {
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
+                "chunk_gated_delta_rule: q/k/v 必须是 4 维");
+    TORCH_CHECK(chunk_size > 0, "chunk_gated_delta_rule: chunk_size 必须为正");
+    const int64_t B = q.size(0), T = q.size(1), Hq = q.size(2), Dk = q.size(3);
+    const int64_t Hk = k.size(2);
+    const int64_t Hv = v.size(2), Dv = v.size(3);
+    TORCH_CHECK(k.size(0) == B && k.size(1) == T, "chunk_gated_delta_rule: k 的 B/T 应与 q 相同");
+    TORCH_CHECK(v.size(0) == B && v.size(1) == T, "chunk_gated_delta_rule: v 的 B/T 应与 q 相同");
+    TORCH_CHECK(Hk == Hq, "chunk_gated_delta_rule: k 头数应与 q 相同");
+    TORCH_CHECK(k.size(3) == Dk, "chunk_gated_delta_rule: k 的 head_dim 应与 q 相同");
+    TORCH_CHECK(Hv % Hq == 0, "chunk_gated_delta_rule: Hv 必须是 Hq 的整数倍");
+    TORCH_CHECK(g.dim() == 3 && g.size(0) == B && g.size(1) == T && g.size(2) == Hv,
+                "chunk_gated_delta_rule: g 应为 [B,T,Hv]");
+    TORCH_CHECK(beta.sizes() == g.sizes(), "chunk_gated_delta_rule: beta 应为 [B,T,Hv]");
+    if (initial_state.defined()) {
+        TORCH_CHECK(initial_state.dim() == 4 && initial_state.size(0) == B &&
+                        initial_state.size(1) == Hv && initial_state.size(2) == Dk &&
+                        initial_state.size(3) == Dv,
+                    "chunk_gated_delta_rule: initial_state 应为 [B,Hv,Dk,Dv]");
+    }
+
+    const int64_t rep = Hv / Hq;
+    auto l2norm = [eps](const torch::Tensor& t) {
+        auto n = (t * t).sum(/*dim=*/-1, /*keepdim=*/true);
+        return t * torch::rsqrt(n + eps);
+    };
+
+    auto qf = l2norm(to_f32(q));
+    auto kf = l2norm(to_f32(k));
+    if (rep > 1) {
+        qf = qf.repeat_interleave(rep, /*dim=*/2);
+        kf = kf.repeat_interleave(rep, /*dim=*/2);
+    }
+    auto vf = to_f32(v);
+    auto gf = to_f32(g);
+    auto bf = to_f32(beta);
+
+    // [B, T, H, D] -> [B, H, T, D]
+    qf = qf.transpose(1, 2).contiguous();
+    kf = kf.transpose(1, 2).contiguous();
+    vf = vf.transpose(1, 2).contiguous();
+    gf = gf.transpose(1, 2).contiguous();
+    bf = bf.transpose(1, 2).contiguous();
+
+    // 右侧补零到 chunk_size 的整数倍：beta=0 -> 不写状态，g=0 -> 不衰减。
+    const int64_t C = chunk_size;
+    const int64_t Tp = ((T + C - 1) / C) * C;
+    const int64_t NC = Tp / C;
+    if (Tp != T) {
+        const int64_t pad = Tp - T;
+        qf = torch::constant_pad_nd(qf, {0, 0, 0, pad}, 0.0);
+        kf = torch::constant_pad_nd(kf, {0, 0, 0, pad}, 0.0);
+        vf = torch::constant_pad_nd(vf, {0, 0, 0, pad}, 0.0);
+        gf = torch::constant_pad_nd(gf, {0, pad}, 0.0);
+        bf = torch::constant_pad_nd(bf, {0, pad}, 0.0);
+    }
+
+    auto q4 = qf.reshape({B, Hv, NC, C, Dk});
+    auto k4 = kf.reshape({B, Hv, NC, C, Dk});
+    auto kb = k4 * bf.reshape({B, Hv, NC, C, 1});   // beta * k
+    auto vb = vf.reshape({B, Hv, NC, C, Dv}) * bf.reshape({B, Hv, NC, C, 1});  // beta * v
+
+    auto cum = gf.reshape({B, Hv, NC, C}).cumsum(/*dim=*/3);  // [B, Hv, NC, C]
+    auto cum_last = cum.select(3, C - 1);                    // [B, Hv, NC]
+
+    auto strictly_upper =
+        torch::ones({C, C}, torch::TensorOptions().dtype(torch::kBool).device(q.device()))
+            .triu(1);
+    auto pairwise = (cum.unsqueeze(4) - cum.unsqueeze(3))
+                        .masked_fill(strictly_upper, -std::numeric_limits<double>::infinity())
+                        .exp();  // [B, Hv, NC, C, C]
+    auto ut = torch::matmul(kb, k4.transpose(-1, -2)) * pairwise;
+    auto intra = torch::matmul(q4, k4.transpose(-1, -2)) * pairwise;
+    auto decayed_kb = kb * cum.exp().unsqueeze(-1);
+
+    // 单位下三角求解（ut 对角线上的 beta_i 不参与）。
+    auto u = torch::linalg_solve_triangular(ut, vb, /*upper=*/false, /*left=*/true,
+                                            /*unitriangular=*/true);
+    auto k_cum = torch::linalg_solve_triangular(ut, decayed_kb, /*upper=*/false,
+                                                /*left=*/true, /*unitriangular=*/true);
+
+    auto q_dec = q4 * cum.exp().unsqueeze(-1);
+    auto k_dec = k4 * (cum_last.unsqueeze(-1) - cum).exp().unsqueeze(-1);
+    auto chunk_decay = cum_last.exp();
+
+    auto S = initial_state.defined()
+                 ? to_f32(initial_state).clone()
+                 : torch::zeros({B, Hv, Dk, Dv}, qf.options());
+    auto out = torch::empty({B, Hv, NC, C, Dv}, qf.options());
+    for (int64_t n = 0; n < NC; ++n) {
+        auto v_new = u.select(2, n) - torch::matmul(k_cum.select(2, n), S);  // [B, Hv, C, Dv]
+        auto inter = torch::matmul(q_dec.select(2, n), S);                   // [B, Hv, C, Dv]
+        out.select(2, n).copy_(inter + torch::matmul(intra.select(2, n), v_new));
+        auto cd = chunk_decay.select(2, n).unsqueeze(-1).unsqueeze(-1);      // [B, Hv, 1, 1]
+        S = S * cd + torch::matmul(k_dec.select(2, n).transpose(-1, -2), v_new);
+    }
+    auto o = out.reshape({B, Hv, Tp, Dv}).narrow(2, 0, T).transpose(1, 2);  // [B, T, Hv, Dv]
+    return {cast_back(o.contiguous(), q), S};
+}
+
+// ===========================================================================
 // 7. PLE / Engram
 // ===========================================================================
 std::vector<int64_t> ple_head_vocab_sizes(const PleConfig& cfg) {
