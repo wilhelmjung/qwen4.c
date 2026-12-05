@@ -6,6 +6,10 @@
 // decode MoE 自定义 kernel；只在链接了 src/kernels/moe_decode.cu 的 target 上启用。
 #include "kernels/moe_decode.cuh"
 #endif
+#if defined(QWEN4_ENABLE_GDN_CHUNK_KERNEL)
+// GDN 分块 prefill 的跨 chunk 递推 kernel；只在链接了 src/kernels/gdn_chunk.cu 的 target 上启用。
+#include "kernels/gdn_chunk.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -452,12 +456,21 @@ DeltaNetResult chunk_gated_delta_rule(const torch::Tensor& q,
                  ? to_f32(initial_state).clone()
                  : torch::zeros({B, Hv, Dk, Dv}, qf.options());
     auto out = torch::empty({B, Hv, NC, C, Dv}, qf.options());
-    for (int64_t n = 0; n < NC; ++n) {
-        auto v_new = u.select(2, n) - torch::matmul(k_cum.select(2, n), S);  // [B, Hv, C, Dv]
-        auto inter = torch::matmul(q_dec.select(2, n), S);                   // [B, Hv, C, Dv]
-        out.select(2, n).copy_(inter + torch::matmul(intra.select(2, n), v_new));
-        auto cd = chunk_decay.select(2, n).unsqueeze(-1).unsqueeze(-1);      // [B, Hv, 1, 1]
-        S = S * cd + torch::matmul(k_dec.select(2, n).transpose(-1, -2), v_new);
+    // 跨 chunk 递推：优先走融合 CUDA kernel（一个 block 持有 S 顺序遍历 NC 个 chunk，
+    // src/kernels/gdn_chunk.cu）；维度不符 / 非 CUDA / QWEN4_GDN_KERNEL=0 时回退串行循环。
+    bool fused = false;
+#if defined(QWEN4_ENABLE_GDN_CHUNK_KERNEL)
+    fused = qwen4::kernels::gdn_chunk_cuda_available() &&
+            qwen4::kernels::gdn_chunk_run(u, k_cum, q_dec, k_dec, intra, chunk_decay, S, out);
+#endif
+    if (!fused) {
+        for (int64_t n = 0; n < NC; ++n) {
+            auto v_new = u.select(2, n) - torch::matmul(k_cum.select(2, n), S);  // [B, Hv, C, Dv]
+            auto inter = torch::matmul(q_dec.select(2, n), S);                   // [B, Hv, C, Dv]
+            out.select(2, n).copy_(inter + torch::matmul(intra.select(2, n), v_new));
+            auto cd = chunk_decay.select(2, n).unsqueeze(-1).unsqueeze(-1);      // [B, Hv, 1, 1]
+            S = S * cd + torch::matmul(k_dec.select(2, n).transpose(-1, -2), v_new);
+        }
     }
     auto o = out.reshape({B, Hv, Tp, Dv}).narrow(2, 0, T).transpose(1, 2);  // [B, T, Hv, Dv]
     return {cast_back(o.contiguous(), q), S};

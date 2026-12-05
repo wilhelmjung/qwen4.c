@@ -4,6 +4,9 @@ project(qwen4_c LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# TorchConfig.cmake 会按 torch 构建时的 TORCH_CUDA_ARCH_LIST（7.5;8.0;…;12.0）往 CMAKE_CUDA_FLAGS
+# 塞 7 个 -gencode；自定义 kernel 用的 bf16 mma 需要 sm_80，只编 A800 的架构（也省 6 倍 nvcc 时间）。
+set(TORCH_CUDA_ARCH_LIST "8.0")
 find_package(Torch REQUIRED)
 find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp
     HINTS "${TORCH_INSTALL_PREFIX}/../include/cudnn_frontend/thirdparty"
@@ -30,7 +33,10 @@ if(QWEN4_ENABLE_CUDA_KERNELS)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     target_sources(qwen4 PRIVATE src/kernels/moe_decode.cu)
-    target_compile_definitions(qwen4 PRIVATE QWEN4_ENABLE_CUDA_KERNELS QWEN4_ENABLE_MOE_DECODE_KERNEL)
+    # GDN 跨 chunk 递推 kernel（src/kernels/gdn_chunk.cu）：ops.cpp 在 QWEN4_ENABLE_GDN_CHUNK_KERNEL 下启用钩子。
+    target_sources(qwen4 PRIVATE src/kernels/gdn_chunk.cu)
+    target_compile_definitions(qwen4 PRIVATE QWEN4_ENABLE_CUDA_KERNELS QWEN4_ENABLE_MOE_DECODE_KERNEL
+        QWEN4_ENABLE_GDN_CHUNK_KERNEL)
 endif()
 # MoE 分组 prefill（padded batched bf16 GEMM），纯 LibTorch。
 target_sources(qwen4 PRIVATE src/moe_grouped.cpp)
@@ -59,7 +65,8 @@ if(BUILD_TESTING)
         target_compile_features(gdn_perf_test PRIVATE cxx_std_20)
         target_include_directories(gdn_perf_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
         target_link_libraries(gdn_perf_test PRIVATE ${TORCH_LIBRARIES})
-        target_compile_definitions(gdn_perf_test PRIVATE QWEN4_ENABLE_CUDA_KERNELS)
+        target_compile_definitions(gdn_perf_test PRIVATE QWEN4_ENABLE_CUDA_KERNELS
+            QWEN4_ENABLE_GDN_CHUNK_KERNEL)
         add_test(NAME gdn_perf COMMAND gdn_perf_test correct quick)
     endif()
 
