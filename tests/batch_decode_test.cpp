@@ -176,6 +176,8 @@ int main(int argc, char** argv) {
 
     EngineOptions opts;
     opts.device = device;
+    // 多进程 TP：按 torchrun 风格环境变量自动识别（RANK/WORLD_SIZE/LOCAL_RANK）。
+    if (const char* ws = std::getenv("WORLD_SIZE")) opts.tp = std::atoi(ws);
     Engine engine(model_dir, opts);
     engine.load_weights();
 
