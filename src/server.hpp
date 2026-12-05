@@ -27,6 +27,8 @@ struct ServerOptions {
     int max_batch = 0;
     // 单请求 prompt + max_tokens 的上限（<=0 用调度器默认）。
     int64_t max_context = 0;
+    // 每个 tick 最多 prefill 的 token 数（<=0 用调度器默认 2048）。
+    int64_t prefill_chunk = 0;
     // 请求未给 max_tokens 时的默认生成长度。
     int64_t default_max_tokens = 32;
     // 单请求 max_tokens 上限，防止误用导致超长阻塞。

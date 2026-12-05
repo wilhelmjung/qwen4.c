@@ -11,8 +11,9 @@
 //                                  必须是 token id 数组；纯文本返回 501
 //
 // 执行模型：
-//   * 单线程事件循环 + 连续批处理（scheduler.hpp）。每个请求 prefill 一次，之后
-//     每轮与其它在途请求一起 decode 一步，不再逐 token 重算 prompt。
+//   * 单线程事件循环 + 连续批处理（scheduler.hpp）。prompt 分块 prefill，每轮至多
+//     处理一块，之后与其它在途请求一起 decode 一步；长 prompt 不会卡住别人的解码，
+//     也不再逐 token 重算 prompt。
 //   * HTTP 读写全部非阻塞：请求的读取、校验、排队都在事件循环里完成，生成期间
 //     持续 poll 以发现新连接和客户端断开；SSE chunk 先写入每连接缓冲，可写时
 //     再 flush。
@@ -467,13 +468,16 @@ int64_t env_int(const char* name, int64_t fallback, int64_t lo, int64_t hi) {
     return static_cast<int64_t>(parsed);
 }
 
-// --max-batch / --max-context（ServerOptions）优先；未给时读环境变量；都没有用默认值。
+// ServerOptions（--max-batch / --max-context / --prefill-chunk）先生效；环境变量若设置
+// 则覆盖；都没有用调度器默认值。
 SchedulerConfig make_scheduler_config(const ServerOptions& opts) {
     SchedulerConfig cfg;
     if (opts.max_batch > 0) cfg.max_batch = opts.max_batch;
     if (opts.max_context > 0) cfg.max_context = opts.max_context;
+    if (opts.prefill_chunk > 0) cfg.prefill_chunk = opts.prefill_chunk;
     cfg.max_batch = static_cast<int>(env_int("QWEN4_MAX_BATCH", cfg.max_batch, 1, 4096));
     cfg.max_context = env_int("QWEN4_MAX_CONTEXT", cfg.max_context, 1, INT64_MAX);
+    cfg.prefill_chunk = env_int("QWEN4_PREFILL_CHUNK", cfg.prefill_chunk, 1, INT64_MAX);
     return cfg;
 }
 
@@ -643,7 +647,9 @@ void start_generation(ServerContext& ctx, Conn& c, const json& body, bool chat) 
                           ") exceeds max-context (" + std::to_string(ctx.sched_cfg.max_context) + ")");
         return;
     }
-    const std::size_t in_flight = ctx.sched->running() + ctx.sched->waiting();
+    // 在途 = 正在 decode + 正在 prefill + 排队。
+    const std::size_t in_flight =
+        ctx.sched->running() + ctx.sched->prefilling() + ctx.sched->waiting();
     if (in_flight >= static_cast<std::size_t>(ctx.sched_cfg.max_batch) * kQueueFactor) {
         respond_error(c, 503, "server overloaded: too many queued requests");
         return;
@@ -696,11 +702,21 @@ void handle_metrics(const ServerContext& ctx, Conn& c) {
     payload["uptime_seconds"] = elapsed_ms(ctx.stats.started, Clock::now()) / 1000.0;
     payload["model"] = ctx.opts.model_name;
     payload["connections"] = ctx.conns.size();
+    // 分块 prefill / 解码步的调度器指标。
+    payload["prefill_chunks"] = ctx.sched->prefill_chunks();
+    payload["prefill_tokens"] = ctx.sched->prefill_tokens();
+    payload["prefill_done"] = ctx.sched->prefill_done();
+    payload["decode_steps"] = ctx.sched->decode_steps();
+    payload["avg_ttft_ms"] = ctx.sched->avg_ttft_ms();
+    payload["avg_step_ms"] = ctx.sched->avg_step_ms();
+    payload["avg_prefill_chunk_ms"] = ctx.sched->avg_prefill_chunk_ms();
     payload["scheduler"] = json{{"running", ctx.sched->running()},
+                                {"prefilling", ctx.sched->prefilling()},
                                 {"waiting", ctx.sched->waiting()},
                                 {"steps", ctx.sched->steps()},
                                 {"max_batch", ctx.sched_cfg.max_batch},
-                                {"max_context", ctx.sched_cfg.max_context}};
+                                {"max_context", ctx.sched_cfg.max_context},
+                                {"prefill_chunk", ctx.sched_cfg.prefill_chunk}};
     respond(c, 200, "application/json", payload.dump());
 }
 
@@ -945,7 +961,8 @@ int run_server(Engine& engine, const ServerOptions& options) {
     set_nonblocking(listen_fd);
     std::cout << "listening on " << options.host << ":" << options.port
               << " (max_batch=" << scfg.max_batch << " max_context=" << scfg.max_context
-              << " eos=" << scfg.eos_token_id << (tp_enabled ? " tp=leader" : "") << ")"
+              << " prefill_chunk=" << scfg.prefill_chunk << " eos=" << scfg.eos_token_id
+              << (tp_enabled ? " tp=leader" : "") << ")"
               << std::endl;
 
     int rc = 0;
