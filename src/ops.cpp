@@ -50,15 +50,10 @@ inline int64_t prev_prime(int64_t n) {
 // 1. RMSNorm
 // ===========================================================================
 torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
+    // 单 kernel：ATen 内部以 fp32 累加统计量，输出与 x 同 dtype。权重按 x 的 dtype
+    // 广播相乘，避免把整张激活转成 fp32 再转回。
     TORCH_CHECK(x.dim() >= 1, "rms_norm: x 至少 1 维");
-    const int64_t D = x.size(-1);
-    TORCH_CHECK(weight.numel() == D, "rms_norm: weight 元素数 ", weight.numel(),
-                " 与最后一维 ", D, " 不符");
-    auto xf = to_f32(x);
-    auto wf = to_f32(weight).reshape({D});
-    auto ms = (xf * xf).mean(-1, /*keepdim=*/true);
-    auto y = xf * torch::rsqrt(ms + eps) * wf;
-    return cast_back(y, x);
+    return torch::rms_norm(x, {x.size(-1)}, weight.to(x.scalar_type()).reshape({x.size(-1)}), eps);
 }
 
 // ===========================================================================
@@ -73,30 +68,26 @@ torch::Tensor rms_norm_grouped(const torch::Tensor& x, const torch::Tensor& weig
                 " 不能被 group_size ", group_size, " 整除");
     const int64_t G = D / group_size;
 
-    auto xf = to_f32(x);
-    auto orig_sizes = xf.sizes().vec();
+    auto orig_sizes = x.sizes().vec();
     auto grouped_sizes = orig_sizes;
-    const size_t nd = grouped_sizes.size();
-    grouped_sizes[nd - 1] = G;
+    grouped_sizes[grouped_sizes.size() - 1] = G;
     grouped_sizes.push_back(group_size);
-    auto xg = xf.reshape(grouped_sizes);
-    auto ms = (xg * xg).mean(-1, /*keepdim=*/true);
-    auto yg = xg * torch::rsqrt(ms + eps);
+    auto xg = x.reshape(grouped_sizes);
+    auto yg = torch::rms_norm(xg, {group_size}, std::nullopt, eps);  // 无权重，单 kernel
 
-    auto wf = to_f32(weight);
-    if (wf.numel() == D) {
-        // 广播到 [..., G, group_size]：前导维全为 1
+    auto w = weight.to(x.scalar_type());
+    if (w.numel() == D) {
         std::vector<int64_t> wshape(grouped_sizes.size(), 1);
         wshape[wshape.size() - 2] = G;
         wshape[wshape.size() - 1] = group_size;
-        yg = yg * wf.reshape(wshape);
-    } else if (wf.numel() == group_size) {
-        yg = yg * wf.reshape({group_size});
+        yg = yg * w.reshape(wshape);
+    } else if (w.numel() == group_size) {
+        yg = yg * w.reshape({group_size});
     } else {
-        TORCH_CHECK(false, "rms_norm_grouped: weight 元素数 ", wf.numel(),
+        TORCH_CHECK(false, "rms_norm_grouped: weight 元素数 ", w.numel(),
                     " 既不是 ", D, " 也不是 ", group_size);
     }
-    return cast_back(yg.reshape(orig_sizes), x);
+    return yg.reshape(orig_sizes);
 }
 
 // ===========================================================================
@@ -105,8 +96,7 @@ torch::Tensor rms_norm_grouped(const torch::Tensor& x, const torch::Tensor& weig
 torch::Tensor rms_norm_gated(const torch::Tensor& x, const torch::Tensor& z,
                              const torch::Tensor& weight, double eps) {
     TORCH_CHECK(x.sizes() == z.sizes(), "rms_norm_gated: x 与 z 形状不一致");
-    auto y = to_f32(rms_norm(x, weight, eps)) * silu_act(to_f32(z));
-    return cast_back(y, x);
+    return rms_norm(x, weight, eps) * silu_act(z);
 }
 
 // ===========================================================================
@@ -132,12 +122,14 @@ HyperConnectionResult hyper_connection(const torch::Tensor& h,
                     inject_w.size(1) == hc_count * hidden,
                 "hyper_connection: inject_w 应为 [hc, hc*hidden]");
 
-    auto hf = to_f32(h);
-    auto hn = rms_norm_grouped(hf, hc_norm_w, hidden, eps);  // [..., hc*hidden]
+    // 全程 bf16：norm 统计量在 ATen 内部 fp32 累加，GEMM 走 tensor core。
+    // 质量由 GSM8K 300 题门把关（vLLM 同样 bf16 端到端）；logits cosine 在 bf16
+    // 噪声带内（参考实现自身 bf16 vs fp32 = 0.9954），不作为硬门。
+    auto hn = rms_norm_grouped(h, hc_norm_w, hidden, eps);       // [..., hc*hidden]
 
-    auto down = torch::matmul(hn, to_f32(down_w).t());            // [..., lowrank]
-    auto act = silu_act(down / static_cast<double>(hc_count));        // [..., lowrank]
-    auto up = torch::matmul(act, to_f32(up_w).t());               // [..., hc*hidden]
+    auto down = torch::matmul(hn, down_w.t());                   // [..., lowrank]
+    auto act = silu_act(down / static_cast<double>(hc_count));   // [..., lowrank]
+    auto up = torch::matmul(act, up_w.t());                      // [..., hc*hidden]
     auto w = torch::sigmoid(up);
 
     auto view_sizes = h.sizes().vec();
@@ -147,10 +139,10 @@ HyperConnectionResult hyper_connection(const torch::Tensor& h,
     auto hnv = hn.reshape(view_sizes);
     auto mixed = (wv * hnv).mean(/*dim=*/-2);
 
-    auto inj = 2.0 * torch::sigmoid(torch::matmul(hn, to_f32(inject_w).t()) /
+    auto inj = 2.0 * torch::sigmoid(torch::matmul(hn, inject_w.t()) /
                                     static_cast<double>(hc_count));
 
-    return {cast_back(mixed, h), cast_back(inj, h)};
+    return {mixed, inj};
 }
 
 // ===========================================================================
@@ -171,18 +163,18 @@ torch::Tensor moe_forward(const torch::Tensor& x,
                 "moe_forward: gate_w 应为 [num_experts, hidden]");
     TORCH_CHECK(gate_up_w.dim() == 3 && gate_up_w.size(0) == num_experts &&
                     gate_up_w.size(1) == 2 * inter && gate_up_w.size(2) == hidden,
-                "moe_forward: gate_up_w 应为 [E, 2*inter, hidden]");
+                "moe_forward: gate_up_proj 应为 [E, 2*inter, hidden]");
     TORCH_CHECK(down_w.dim() == 3 && down_w.size(0) == num_experts &&
                     down_w.size(1) == hidden && down_w.size(2) == inter,
                 "moe_forward: down_w 应为 [E, hidden, inter]");
     TORCH_CHECK(top_k > 0 && top_k <= num_experts, "moe_forward: top_k 越界");
 
-    auto xf = to_f32(x);
-    auto x2 = xf.reshape({-1, hidden});
+    // 专家 GEMM 走 bf16 tensor core；router 的 softmax / top-k 与路由权重累加用 fp32。
+    auto x2 = x.reshape({-1, hidden}).to(gate_up_w.scalar_type());  // [N, hidden] bf16
     const int64_t N = x2.size(0);
 
     // ---- router ----
-    auto logits = torch::matmul(x2, to_f32(gate_w).t());  // [N, E]
+    auto logits = torch::matmul(x2, gate_w.t()).to(torch::kFloat32);  // [N, E]
     auto probs = torch::softmax(logits, /*dim=*/-1);
     auto topk_res = torch::topk(probs, top_k, /*dim=*/-1);
     auto topv = std::get<0>(topk_res);  // [N, top_k]
@@ -191,40 +183,32 @@ torch::Tensor moe_forward(const torch::Tensor& x,
         topv = topv / topv.sum(/*dim=*/-1, /*keepdim=*/true);
     }
 
-    // ---- 共享专家 ----
-    auto sg = torch::matmul(x2, to_f32(shared_gate_w).t());  // [N, inter]
-    auto su = torch::matmul(x2, to_f32(shared_up_w).t());    // [N, inter]
+    // ---- 共享专家（bf16）----
+    auto sg = torch::matmul(x2, shared_gate_w.t());  // [N, inter]
+    auto su = torch::matmul(x2, shared_up_w.t());    // [N, inter]
     auto sact = silu_act(sg) * su;
-    auto shared = torch::matmul(sact, to_f32(shared_down_w).t());  // [N, hidden]
-
-    auto seg = to_f32(shared_expert_gate_w).reshape({hidden, 1});
-    auto sgate = torch::sigmoid(torch::matmul(x2, seg));  // [N, 1]
+    auto shared = torch::matmul(sact, shared_down_w.t());  // [N, hidden]
+    auto sgate = torch::sigmoid(torch::matmul(x2, shared_expert_gate_w.t()).to(torch::kFloat32));
 
     torch::Tensor routed;
     if (N <= kMoeFastPathMaxTokens) {
-        // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步，
-        // 不把整张 [E, 2*inter, hidden] 表转 fp32。专家权重保持 bf16 直接 bmm，
-        // 累加在 tensor core 内部以 fp32 进行。
+        // decode 快路径：只 gather 被选中的 N*top_k 个专家，不做 nonzero 同步。
         const int64_t K = N * top_k;
         auto idx = topi.reshape({K}).to(torch::kLong);                       // [K]
         auto gu_sel = gate_up_w.index_select(0, idx);                        // [K, 2*inter, hidden]
         auto dn_sel = down_w.index_select(0, idx);                           // [K, hidden, inter]
-        auto h = x2.unsqueeze(1)
-                     .expand({N, top_k, hidden})
-                     .reshape({K, hidden})
-                     .to(gu_sel.scalar_type());                              // [K, hidden]
+        auto h = x2.unsqueeze(1).expand({N, top_k, hidden}).reshape({K, hidden});
         auto gu = torch::bmm(h.unsqueeze(1), gu_sel.transpose(1, 2)).squeeze(1);  // [K, 2*inter]
         auto g = gu.narrow(1, 0, inter);
         auto u = gu.narrow(1, inter, inter);
-        auto act = silu_act(g.to(torch::kFloat32)) * u.to(torch::kFloat32);
-        auto y = torch::bmm(act.to(dn_sel.scalar_type()).unsqueeze(1),
-                            dn_sel.transpose(1, 2)).squeeze(1);             // [K, hidden]
+        auto act = silu_act(g) * u;
+        auto y = torch::bmm(act.unsqueeze(1), dn_sel.transpose(1, 2)).squeeze(1);  // [K, hidden]
         y = y.to(torch::kFloat32) * topv.reshape({K, 1});
         routed = y.view({N, top_k, hidden}).sum(/*dim=*/1);                 // [N, hidden]
     } else {
         // prefill 分组路径：一次 bincount 同步得到各专家的 token 数，按专家排序后
-        // 对连续切片做 GEMM，避免 256 次 nonzero GPU 同步。
-        auto out_acc = torch::zeros({N, hidden}, xf.options());
+        // 对连续切片做 bf16 GEMM，避免 256 次 nonzero GPU 同步。
+        auto out_acc = torch::zeros({N, hidden}, topv.options());
         auto flat = topi.reshape({-1}).to(torch::kLong);                       // [N*top_k]
         auto counts = torch::bincount(flat, /*weights=*/{}, /*minlength=*/num_experts)
                             .to(torch::kCPU);                                 // [E]
@@ -238,12 +222,11 @@ torch::Tensor moe_forward(const torch::Tensor& x,
             const int64_t n = cnt[e];
             if (n == 0) continue;
             auto h = h_all.narrow(0, off, n);                                   // [n, hidden]
-            auto gu_e = to_f32(gate_up_w[e]);
-            auto gu = torch::matmul(h, gu_e.t());                              // [n, 2*inter]
+            auto gu = torch::matmul(h, gate_up_w[e].t());                      // [n, 2*inter]
             auto g = gu.narrow(1, 0, inter);
             auto u = gu.narrow(1, inter, inter);
             auto act = silu_act(g) * u;
-            auto y = torch::matmul(act, to_f32(down_w[e]).t());                // [n, hidden]
+            auto y = torch::matmul(act, down_w[e].t()).to(torch::kFloat32);   // [n, hidden]
             auto w = w_all.narrow(0, off, n).unsqueeze(-1);                    // [n, 1]
             out_acc.index_add_(0, tok.narrow(0, off, n), y * w);
             off += n;
@@ -251,11 +234,11 @@ torch::Tensor moe_forward(const torch::Tensor& x,
         routed = out_acc;
     }
 
-    auto out = routed + sgate * shared;
+    auto out = routed + sgate * shared.to(torch::kFloat32);
 
     auto out_sizes = x.sizes().vec();
     out_sizes[out_sizes.size() - 1] = hidden;
-    return cast_back(out.reshape(out_sizes), x);
+    return out.to(x.scalar_type()).reshape(out_sizes);
 }
 
 // ===========================================================================
