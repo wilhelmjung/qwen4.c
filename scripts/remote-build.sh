@@ -10,7 +10,7 @@ JOBS=${QWEN4_BUILD_JOBS:-8}
 "$(dirname "$0")/xr.sh" "docker exec $CONTAINER bash -lc '
   set -e
   cd $WORKDIR
-  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQWEN4_ENABLE_CUDA_KERNELS=ON \
     -DCMAKE_PREFIX_PATH=\$(python3 -c \"import torch; print(torch.utils.cmake_prefix_path)\") >/tmp/cmake.log 2>&1 || { tail -40 /tmp/cmake.log; exit 1; }
   cmake --build build -j$JOBS 2>&1 | tail -40
 '"
