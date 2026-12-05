@@ -1917,8 +1917,8 @@ struct Engine::Impl {
         h = run_layers(h, positions, ple_emb, state_ref(st), /*step=*/false, T);
         trace.reset();
         st.position = T;
-        auto logits = final_logits(h);  // [1, T, vocab]
-        return logits.select(1, T - 1);  // [1, vocab]
+        // 只对最后一个位置算 lm_head：全序列的 fp32 logits 在 64K 时是 [1,64K,V/tp] ≈ 30 GB。
+        return final_logits(h.narrow(1, T - 1, 1)).select(1, 0);  // [1, vocab]
     }
 
     // ---- decode：单 token 增量前向，返回 logits [1, vocab] ----
