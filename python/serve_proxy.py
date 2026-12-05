@@ -17,10 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+KEEPALIVE_S = 10.0  # 非流式长生成期间的 keep-alive 间隔（秒）
 
 
 class State:
@@ -159,32 +163,59 @@ class Handler(BaseHTTPRequestHandler):
         created = int(time.time())
 
         if not stream:
+            # 非流式：立即回 chunked 响应头，生成期间每 KEEPALIVE_S 秒发一个空格
+            # （JSON 允许前导空白），避免客户端在长生成期间读超时。
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
             parts = []
             usage = None
             try:
-                for delta, u in engine_stream(prompt_ids, max_tokens, ignore_eos, temperature):
-                    parts.append(delta)
-                    if u:
-                        usage = u
+                last_byte = time.time()
+                # 用守护线程定期发 keep-alive 空格：生成阻塞在 next() 上时也能推进。
+                stop_ka = threading.Event()
+
+                def keepalive():
+                    while not stop_ka.wait(KEEPALIVE_S):
+                        try:
+                            self._write_chunk(b" ")
+                        except Exception:  # noqa: BLE001
+                            return
+
+                ka = threading.Thread(target=keepalive, daemon=True)
+                ka.start()
+                try:
+                    for delta, u in engine_stream(prompt_ids, max_tokens, ignore_eos, temperature):
+                        parts.append(delta)
+                        if u:
+                            usage = u
+                finally:
+                    stop_ka.set()
+                    ka.join()
             except Exception as exc:  # noqa: BLE001
-                self._json(500, {"error": str(exc)})
+                self._write_chunk(json.dumps({"error": str(exc)}).encode())
+                self.wfile.write(b"0\r\n\r\n")
                 return
             text_out = "".join(parts)
             if usage:
                 State.completion_tokens += usage.get("completion_tokens", 0)
             if self.path == "/v1/chat/completions":
-                self._json(200, {
+                payload = {
                     "id": rid, "object": "chat.completion", "created": created,
                     "model": State.model_name,
                     "choices": [{"index": 0, "finish_reason": "stop",
                                  "message": {"role": "assistant", "content": text_out}}],
-                    "usage": usage})
+                    "usage": usage}
             else:
-                self._json(200, {
+                payload = {
                     "id": rid, "object": "text_completion", "created": created,
                     "model": State.model_name,
                     "choices": [{"index": 0, "text": text_out, "finish_reason": "stop"}],
-                    "usage": usage})
+                    "usage": usage}
+            self._write_chunk(json.dumps(payload).encode())
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
             return
 
         self._start_sse()
@@ -236,7 +267,11 @@ def main() -> int:
     State.tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     State.engine = args.engine.rstrip("/")
     State.model_name = args.model_name
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    class Proxy(ThreadingHTTPServer):
+        request_queue_size = 256  # 默认 5，高并发短连接会被内核重置
+        daemon_threads = True
+
+    server = Proxy((args.host, args.port), Handler)
     print(f"[proxy] tokenizer ok ({type(State.tok).__name__}); listening on {args.host}:{args.port} -> {State.engine}", flush=True)
     server.serve_forever()
     return 0

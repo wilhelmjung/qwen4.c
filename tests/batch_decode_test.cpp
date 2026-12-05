@@ -24,6 +24,7 @@
 #include "model.hpp"
 
 #include <torch/torch.h>
+#include <torch/csrc/autograd/profiler.h>
 
 #include <algorithm>
 #include <chrono>
@@ -319,9 +320,14 @@ int main(int argc, char** argv) {
             toks.push_back(argmax(logits));
         }
         for (int64_t s = 0; s < 3; ++s) toks = engine.forward_step_batch_argmax(toks, sts);
+        // QWEN4_TRACE=FILE：抓 repeat 次 batch step 的 torch profiler trace。
+        const char* trace_path = std::getenv("QWEN4_TRACE");
+        std::optional<torch::autograd::profiler::RecordProfile> trace;
+        if (trace_path && *trace_path) trace.emplace(std::string(trace_path) + "." + std::to_string(B));
         const auto t0 = std::chrono::steady_clock::now();
         for (int64_t s = 0; s < repeat; ++s) toks = engine.forward_step_batch_argmax(toks, sts);
         const double batch_ms = ms_since(t0) / static_cast<double>(repeat);
+        trace.reset();
 
         for (int64_t b = 0; b < B; ++b) {
             sts[static_cast<size_t>(b)] = engine.create_state();

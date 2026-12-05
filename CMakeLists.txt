@@ -36,6 +36,12 @@ if(QWEN4_ENABLE_CUDA_KERNELS)
     target_compile_definitions(qwen4 PRIVATE QWEN4_ENABLE_CUDA_KERNELS)
 endif()
 
+# 批处理 decode 的基准/一致性工具（不进 ctest：需要完整权重和 GPU）。
+add_executable(batch_decode_test tests/batch_decode_test.cpp src/config.cpp src/safetensors.cpp src/ops.cpp src/model.cpp)
+target_compile_features(batch_decode_test PRIVATE cxx_std_20)
+target_include_directories(batch_decode_test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}" src)
+target_link_libraries(batch_decode_test PRIVATE ${TORCH_LIBRARIES})
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_safetensors tests/test_safetensors.cpp src/safetensors.cpp)
