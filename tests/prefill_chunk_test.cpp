@@ -335,6 +335,7 @@ int main(int argc, char** argv) {
 
     EngineOptions opts;
     opts.device = device;
+    if (const char* ws = std::getenv("WORLD_SIZE")) opts.tp = std::atoi(ws);  // 多进程 TP
     Engine engine(model_dir, opts);
     {
         const std::string d = device.rfind("cuda", 0) == 0 ? device : "cpu";
