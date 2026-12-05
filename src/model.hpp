@@ -126,6 +126,12 @@ public:
     std::vector<float> forward_prefill(const std::vector<int64_t>& tokens, DecodeState& state);
     // decode：处理单个 token（需先 prefill），返回 logits [vocab]。
     std::vector<float> forward_step(int64_t token, DecodeState& state);
+    // 分块 prefill：从 prompt[begin, end) 中处理最多 max_chunk 个 token（KV 追加、GDN
+    // 状态与 conv 历史跨块延续），返回新的 offset。当返回值 == prompt.size() 时整个
+    // prompt 已处理完，out_last 被填上最后位置的 logits；否则 out_last 不动。
+    // 首块前 state 必须是新 create_state()。中途可以用 forward_step 解码别的序列。
+    size_t forward_prefill_chunk(const std::vector<int64_t>& prompt, DecodeState& state,
+                                 size_t begin, int64_t max_chunk, std::vector<float>* out_last);
     // 批处理 decode：一次前向把 B 个序列各推进 1 个 token（batch 维 GDN 递推 +
     // 按各自 position 做 mask 的 KV 注意力 + N=B 的 MoE + 各自 position 的 RoPE），
     // 各序列的 position 可以不同。tokens.size() 必须等于 states.size()，且每个

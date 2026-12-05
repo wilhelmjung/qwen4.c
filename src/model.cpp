@@ -2220,6 +2220,24 @@ std::vector<float> Engine::forward_step(int64_t token, DecodeState& state) {
     return out;
 }
 
+size_t Engine::forward_prefill_chunk(const std::vector<int64_t>& prompt, DecodeState& state,
+                                     size_t begin, int64_t max_chunk, std::vector<float>* out_last) {
+    // TODO(chunk): 真正的分块延续（KV 位置偏移、conv 历史左填充、GDN 状态跨块）。
+    // 当前一次性处理剩余全部 token，仅保证语义正确。
+    impl_->load_weights();
+    TORCH_CHECK(begin == 0 || state.position == static_cast<int64_t>(begin),
+                "forward_prefill_chunk: 目前只支持从头开始");
+    (void)max_chunk;
+    auto logits = impl_->prefill(std::vector<int64_t>(prompt.begin() + static_cast<std::ptrdiff_t>(begin),
+                                                      prompt.end()),
+                                 state);
+    if (out_last) {
+        auto last = logits.to(torch::kFloat32).to(torch::kCPU).contiguous();
+        out_last->assign(last.data_ptr<float>(), last.data_ptr<float>() + last.numel());
+    }
+    return prompt.size();
+}
+
 std::vector<int64_t> Engine::forward_step_batch_argmax(const std::vector<int64_t>& tokens,
                                                        std::vector<DecodeState>& states) {
     impl_->load_weights();

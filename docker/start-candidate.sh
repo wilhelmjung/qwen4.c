@@ -10,7 +10,7 @@ for kv in "$@"; do ENVARGS+=(-e "$kv"); done
 
 docker rm -f qwen4-serve >/dev/null 2>&1 || true
 docker run -d --name qwen4-serve --network host --gpus all --ipc=host --shm-size=64g --label owner=will \
-  -e CUDA_VISIBLE_DEVICES="$GPUS" -e PYTHONUNBUFFERED=1 "${ENVARGS[@]}" \
+  -e CUDA_VISIBLE_DEVICES="$GPUS" -e PYTHONUNBUFFERED=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "${ENVARGS[@]}" \
   -v /root/qwen4.c:/work -v /models:/models:ro \
   --entrypoint bash vllm/vllm-openai:v0.32.0 -c "
     cd /work
