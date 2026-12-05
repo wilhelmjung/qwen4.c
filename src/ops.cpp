@@ -300,31 +300,36 @@ DeltaNetResult gated_deltanet_recurrent(const torch::Tensor& q,
     auto gf = to_f32(g);
     auto bf = to_f32(beta);
 
+    // [B, T, H, D] -> [B, H, T, D]：只沿 T 串行，B 与头维一起进 bmm 的 batch 维，
+    // 算子数与 B 无关（B 个序列各推进一步只算一次调用）。
+    qf = qf.transpose(1, 2).contiguous();
+    kf = kf.transpose(1, 2).contiguous();
+    vf = vf.transpose(1, 2).contiguous();
+    gf = gf.transpose(1, 2).contiguous();
+    bf = bf.transpose(1, 2).contiguous();
+
     auto S = to_f32(state).clone();  // [B, Hv, Dk, Dv]
-    auto o = torch::zeros({B, T, Hv, Dv}, qf.options());
+    std::vector<torch::Tensor> ots;
+    ots.reserve(static_cast<size_t>(T));
+    for (int64_t t = 0; t < T; ++t) {
+        auto gt = gf.select(2, t).exp().unsqueeze(-1).unsqueeze(-1);  // [B, Hv, 1, 1]
+        auto bt = bf.select(2, t).unsqueeze(-1).unsqueeze(-1);        // [B, Hv, 1, 1]
+        auto kt = kf.select(2, t);                                    // [B, Hv, Dk]
+        auto vt = vf.select(2, t);                                    // [B, Hv, Dv]
+        auto qt = qf.select(2, t);                                    // [B, Hv, Dk]
 
-    for (int64_t b = 0; b < B; ++b) {
-        auto Sb = S.select(0, b).clone();  // [Hv, Dk, Dv]
-        for (int64_t t = 0; t < T; ++t) {
-            auto gt = gf.select(0, b).select(0, t);  // [Hv]
-            auto bt = bf.select(0, b).select(0, t);  // [Hv]
-            auto kt = kf.select(0, b).select(0, t);  // [Hv, Dk]
-            auto vt = vf.select(0, b).select(0, t);  // [Hv, Dv]
-            auto qt = qf.select(0, b).select(0, t);  // [Hv, Dk]
-
-            // 衰减
-            Sb = Sb * gt.exp().view({Hv, 1, 1});
-            // pred = S^T k_t  -> [Hv, Dv]
-            auto pred = torch::bmm(Sb.transpose(1, 2), kt.unsqueeze(-1)).squeeze(-1);
-            auto delta = vt - pred;  // [Hv, Dv]
-            // S += beta * k ⊗ delta
-            Sb = Sb + bt.view({Hv, 1, 1}) * kt.unsqueeze(-1) * delta.unsqueeze(1);
-            // o_t = S^T q_t
-            auto ot = torch::bmm(Sb.transpose(1, 2), qt.unsqueeze(-1)).squeeze(-1);
-            o.select(0, b).select(0, t).copy_(ot);
-        }
-        S.select(0, b).copy_(Sb);
+        // 衰减
+        S = S * gt;
+        // pred = S^T k_t  -> [B, Hv, Dv]
+        auto pred = torch::matmul(S.transpose(2, 3), kt.unsqueeze(-1)).squeeze(-1);
+        auto delta = vt - pred;  // [B, Hv, Dv]
+        // S += beta * k ⊗ delta
+        S = S + bt * kt.unsqueeze(-1) * delta.unsqueeze(2);
+        // o_t = S^T q_t
+        ots.push_back(torch::matmul(S.transpose(2, 3), qt.unsqueeze(-1)).squeeze(-1));
     }
+    auto o = (T == 1) ? ots[0].unsqueeze(2) : torch::stack(ots, /*dim=*/2);  // [B, Hv, T, Dv]
+    o = o.transpose(1, 2);  // [B, T, Hv, Dv]
 
     return {cast_back(o, q), S};
 }

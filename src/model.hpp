@@ -55,6 +55,27 @@ struct Result {
 // 这样前向可以直接用层号取状态。所有张量都在 Engine 的计算设备上；
 // state 由 Engine::create_state() 创建，也可以默认构造后交给
 // forward_prefill() 惰性初始化。
+//
+// 批处理：forward_step_batch_argmax 把参与批处理的 B 个 DecodeState 绑定到一个
+// BatchState 的 [B, ...] 张量上（惰性、首次调用时发生），之后每步直接在这些
+// 张量上原地推进，不再逐序列拼接/回写。单序列 API（forward_prefill /
+// forward_step）对已绑定的状态同样原地更新，两种用法可以交替。
+// 拷贝 DecodeState 会共享同一份存储（无论是否绑定），拷贝出的两个状态不能
+// 当作两个独立序列使用；需要新序列请用 create_state()。
+
+// 批处理解码状态：一次前向同时推进 B 个序列时使用的 [B, ...] 状态张量。
+// 由 forward_step_batch_argmax 按需创建，经 DecodeState::batch 共享持有；
+// 应用层不需要直接读写它。
+struct BatchState {
+    std::vector<torch::Tensor> gdn_state;  // 30 × [B, Hv, Dk, Dv] fp32
+    std::vector<torch::Tensor> gdn_conv;   // 30 × [B, (K-1)*dilation, conv_dim] bf16
+    std::vector<torch::Tensor> qsa_k;      // 10 × [B, Hk, capacity, D] bf16
+    std::vector<torch::Tensor> qsa_v;      // 10 × [B, Hk, capacity, D] bf16
+    torch::Tensor ple_conv;                // [B, (K-1)*dilation, hc*hidden] bf16
+    int64_t size = 0;                      // B
+    int64_t kv_capacity = 0;               // 所有行共用的 KV cache 长度
+};
+
 struct DecodeState {
     std::vector<torch::Tensor> gdn_state;  // 30 × [B, Hv, Dk, Dv] fp32
     std::vector<torch::Tensor> gdn_conv;   // 30 × [B, (K-1)*dilation, conv_dim] bf16
@@ -65,6 +86,10 @@ struct DecodeState {
     int64_t kv_capacity = 0;               // QSA KV cache 已分配长度
     std::vector<int64_t> ids;              // 已处理 token（PLE n-gram 用）
     int64_t since_eos = 0;                 // 距上一个 eos 的 token 数（PLE 分段）
+    // 批处理绑定（可选）。非空时上面的状态张量都是 batch->对应张量在第 slot 行上的
+    // [1, ...] 视图；kv_capacity 等于 batch->kv_capacity。
+    std::shared_ptr<BatchState> batch;
+    int64_t slot = -1;
 };
 
 class Engine {
@@ -89,12 +114,17 @@ public:
     std::vector<float> forward_prefill(const std::vector<int64_t>& tokens, DecodeState& state);
     // decode：处理单个 token（需先 prefill），返回 logits [vocab]。
     std::vector<float> forward_step(int64_t token, DecodeState& state);
-    // 批处理 decode：对 B 个序列各处理 1 个 token，返回 B 组 logits [vocab]。
-    // tokens.size() 必须等于 states.size()。实现应把 B 个序列合并成一次前向
-    // （batch 维 GDN 递推 + 带 mask 的 KV 注意力 + N=B 的 MoE），而不是逐序列循环。
-    // 只返回 argmax 结果的版本，避免每步把 B×vocab 的 fp32 logits 拷回主机。
+    // 批处理 decode：一次前向把 B 个序列各推进 1 个 token（batch 维 GDN 递推 +
+    // 按各自 position 做 mask 的 KV 注意力 + N=B 的 MoE + 各自 position 的 RoPE），
+    // 各序列的 position 可以不同。tokens.size() 必须等于 states.size()，且每个
+    // state 都已 prefill。argmax 在 GPU 上做，只把 B 个 int64 拷回主机。
+    // 参与的 state 会被绑定到一个 BatchState（见上）；成员与顺序保持不变时
+    // 后续各步零拷贝，变化时重新拼接一次。
     std::vector<int64_t> forward_step_batch_argmax(const std::vector<int64_t>& tokens,
                                                    std::vector<DecodeState>& states);
+    // 同上，但返回 B 组 fp32 logits [vocab]（评测 / 调试用；每步有 B×vocab 的主机拷贝）。
+    std::vector<std::vector<float>> forward_step_batch(const std::vector<int64_t>& tokens,
+                                                       std::vector<DecodeState>& states);
 
 private:
     struct Impl;

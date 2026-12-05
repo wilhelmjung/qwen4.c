@@ -115,6 +115,7 @@ DeltaNetResult gated_deltanet_recurrent(const torch::Tensor& q,
                                         const torch::Tensor& state,
                                         double eps = 1e-6);
 
+
 // ===========================================================================
 // 7. PLE / Engram（层 2 的 n-gram 嵌入注入）
 // ===========================================================================
