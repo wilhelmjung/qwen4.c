@@ -10,6 +10,10 @@
 // GDN 分块 prefill 的跨 chunk 递推 kernel；只在链接了 src/kernels/gdn_chunk.cu 的 target 上启用。
 #include "kernels/gdn_chunk.cuh"
 #endif
+#if defined(QWEN4_ENABLE_GDN_PRELOOP_KERNEL)
+// GDN 分块 prefill 的前置段 kernel（l2norm → u/k_cum/q_dec/k_dec/intra）；链接 gdn_preloop.cu 时启用。
+#include "kernels/gdn_preloop.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -389,73 +393,97 @@ DeltaNetResult chunk_gated_delta_rule(const torch::Tensor& q,
     }
 
     const int64_t rep = Hv / Hq;
-    auto l2norm = [eps](const torch::Tensor& t) {
-        auto n = (t * t).sum(/*dim=*/-1, /*keepdim=*/true);
-        return t * torch::rsqrt(n + eps);
-    };
-
-    auto qf = l2norm(to_f32(q));
-    auto kf = l2norm(to_f32(k));
-    if (rep > 1) {
-        qf = qf.repeat_interleave(rep, /*dim=*/2);
-        kf = kf.repeat_interleave(rep, /*dim=*/2);
-    }
-    auto vf = to_f32(v);
-    auto gf = to_f32(g);
-    auto bf = to_f32(beta);
-
-    // [B, T, H, D] -> [B, H, T, D]
-    qf = qf.transpose(1, 2).contiguous();
-    kf = kf.transpose(1, 2).contiguous();
-    vf = vf.transpose(1, 2).contiguous();
-    gf = gf.transpose(1, 2).contiguous();
-    bf = bf.transpose(1, 2).contiguous();
-
-    // 右侧补零到 chunk_size 的整数倍：beta=0 -> 不写状态，g=0 -> 不衰减。
     const int64_t C = chunk_size;
     const int64_t Tp = ((T + C - 1) / C) * C;
     const int64_t NC = Tp / C;
-    if (Tp != T) {
-        const int64_t pad = Tp - T;
-        qf = torch::constant_pad_nd(qf, {0, 0, 0, pad}, 0.0);
-        kf = torch::constant_pad_nd(kf, {0, 0, 0, pad}, 0.0);
-        vf = torch::constant_pad_nd(vf, {0, 0, 0, pad}, 0.0);
-        gf = torch::constant_pad_nd(gf, {0, pad}, 0.0);
-        bf = torch::constant_pad_nd(bf, {0, pad}, 0.0);
+
+    // 前置段（l2norm → u / k_cum / q_dec / k_dec / intra / chunk_decay）：优先走融合 kernel
+    // src/kernels/gdn_preloop.cu（一个 block 处理一个 (b, h, chunk)，bf16 tensor core + 块前代）；
+    // 维度 / dtype 不支持或 QWEN4_GDN_PRELOOP=0 时回退下面的 fp32 路径。
+    torch::Tensor u, k_cum, q_dec, k_dec, intra, chunk_decay;
+    bool preloop_fused = false;
+#if defined(QWEN4_ENABLE_GDN_PRELOOP_KERNEL)
+    {
+        qwen4::kernels::GdnPreloopOut pre;
+        preloop_fused = qwen4::kernels::gdn_preloop_cuda_available() &&
+                        qwen4::kernels::gdn_preloop_run(q, k, v, g, beta, eps, C, pre);
+        if (preloop_fused) {
+            u = pre.u;
+            k_cum = pre.k_cum;
+            q_dec = pre.q_dec;
+            k_dec = pre.k_dec;
+            intra = pre.intra;
+            chunk_decay = pre.chunk_decay;
+        }
     }
+#endif
+    if (!preloop_fused) {
+        auto l2norm = [eps](const torch::Tensor& t) {
+            auto n = (t * t).sum(/*dim=*/-1, /*keepdim=*/true);
+            return t * torch::rsqrt(n + eps);
+        };
 
-    auto q4 = qf.reshape({B, Hv, NC, C, Dk});
-    auto k4 = kf.reshape({B, Hv, NC, C, Dk});
-    auto kb = k4 * bf.reshape({B, Hv, NC, C, 1});   // beta * k
-    auto vb = vf.reshape({B, Hv, NC, C, Dv}) * bf.reshape({B, Hv, NC, C, 1});  // beta * v
+        auto qf = l2norm(to_f32(q));
+        auto kf = l2norm(to_f32(k));
+        if (rep > 1) {
+            qf = qf.repeat_interleave(rep, /*dim=*/2);
+            kf = kf.repeat_interleave(rep, /*dim=*/2);
+        }
+        auto vf = to_f32(v);
+        auto gf = to_f32(g);
+        auto bf = to_f32(beta);
 
-    auto cum = gf.reshape({B, Hv, NC, C}).cumsum(/*dim=*/3);  // [B, Hv, NC, C]
-    auto cum_last = cum.select(3, C - 1);                    // [B, Hv, NC]
+        // [B, T, H, D] -> [B, H, T, D]
+        qf = qf.transpose(1, 2).contiguous();
+        kf = kf.transpose(1, 2).contiguous();
+        vf = vf.transpose(1, 2).contiguous();
+        gf = gf.transpose(1, 2).contiguous();
+        bf = bf.transpose(1, 2).contiguous();
 
-    auto strictly_upper =
-        torch::ones({C, C}, torch::TensorOptions().dtype(torch::kBool).device(q.device()))
-            .triu(1);
-    auto pairwise = (cum.unsqueeze(4) - cum.unsqueeze(3))
-                        .masked_fill(strictly_upper, -std::numeric_limits<double>::infinity())
-                        .exp();  // [B, Hv, NC, C, C]
-    auto ut = torch::matmul(kb, k4.transpose(-1, -2)) * pairwise;
-    auto intra = torch::matmul(q4, k4.transpose(-1, -2)) * pairwise;
-    auto decayed_kb = kb * cum.exp().unsqueeze(-1);
+        // 右侧补零到 chunk_size 的整数倍：beta=0 -> 不写状态，g=0 -> 不衰减。
+        if (Tp != T) {
+            const int64_t pad = Tp - T;
+            qf = torch::constant_pad_nd(qf, {0, 0, 0, pad}, 0.0);
+            kf = torch::constant_pad_nd(kf, {0, 0, 0, pad}, 0.0);
+            vf = torch::constant_pad_nd(vf, {0, 0, 0, pad}, 0.0);
+            gf = torch::constant_pad_nd(gf, {0, pad}, 0.0);
+            bf = torch::constant_pad_nd(bf, {0, pad}, 0.0);
+        }
 
-    // 单位下三角求解（ut 对角线上的 beta_i 不参与）。
-    auto u = torch::linalg_solve_triangular(ut, vb, /*upper=*/false, /*left=*/true,
+        auto q4 = qf.reshape({B, Hv, NC, C, Dk});
+        auto k4 = kf.reshape({B, Hv, NC, C, Dk});
+        auto kb = k4 * bf.reshape({B, Hv, NC, C, 1});   // beta * k
+        auto vb = vf.reshape({B, Hv, NC, C, Dv}) * bf.reshape({B, Hv, NC, C, 1});  // beta * v
+
+        auto cum = gf.reshape({B, Hv, NC, C}).cumsum(/*dim=*/3);  // [B, Hv, NC, C]
+        auto cum_last = cum.select(3, C - 1);                    // [B, Hv, NC]
+
+        auto strictly_upper =
+            torch::ones({C, C}, torch::TensorOptions().dtype(torch::kBool).device(q.device()))
+                .triu(1);
+        auto pairwise = (cum.unsqueeze(4) - cum.unsqueeze(3))
+                            .masked_fill(strictly_upper, -std::numeric_limits<double>::infinity())
+                            .exp();  // [B, Hv, NC, C, C]
+        auto ut = torch::matmul(kb, k4.transpose(-1, -2)) * pairwise;
+        intra = torch::matmul(q4, k4.transpose(-1, -2)) * pairwise;
+        auto decayed_kb = kb * cum.exp().unsqueeze(-1);
+
+        // 单位下三角求解（ut 对角线上的 beta_i 不参与）。
+        u = torch::linalg_solve_triangular(ut, vb, /*upper=*/false, /*left=*/true,
                                             /*unitriangular=*/true);
-    auto k_cum = torch::linalg_solve_triangular(ut, decayed_kb, /*upper=*/false,
+        k_cum = torch::linalg_solve_triangular(ut, decayed_kb, /*upper=*/false,
                                                 /*left=*/true, /*unitriangular=*/true);
 
-    auto q_dec = q4 * cum.exp().unsqueeze(-1);
-    auto k_dec = k4 * (cum_last.unsqueeze(-1) - cum).exp().unsqueeze(-1);
-    auto chunk_decay = cum_last.exp();
+        q_dec = q4 * cum.exp().unsqueeze(-1);
+        k_dec = k4 * (cum_last.unsqueeze(-1) - cum).exp().unsqueeze(-1);
+        chunk_decay = cum_last.exp();
+    }  // !preloop_fused
 
+    const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
     auto S = initial_state.defined()
                  ? to_f32(initial_state).clone()
-                 : torch::zeros({B, Hv, Dk, Dv}, qf.options());
-    auto out = torch::empty({B, Hv, NC, C, Dv}, qf.options());
+                 : torch::zeros({B, Hv, Dk, Dv}, f32_opts);
+    auto out = torch::empty({B, Hv, NC, C, Dv}, f32_opts);
     // 跨 chunk 递推：优先走融合 CUDA kernel（一个 block 持有 S 顺序遍历 NC 个 chunk，
     // src/kernels/gdn_chunk.cu）；维度不符 / 非 CUDA / QWEN4_GDN_KERNEL=0 时回退串行循环。
     bool fused = false;

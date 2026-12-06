@@ -6,7 +6,10 @@
 //   * 注意力走 cuDNN fused attention（原生 GQA + 加性 bias）。torch 的 scaled_dot_product_attention
 //     在 GQA + mask 时落到 math backend（物化 [B,Hq,M,N]），mem-efficient kernel 不支持
 //     Hq != Hk，flash 不支持 mask。
-//   * prefill 按组处理：组内每 tile 个连续 query 取选中块的并集，把并集的 K/V gather 成
+//   * prefill 优先走自定义块稀疏 flash kernel（src/kernels/qsa_sparse.cu，QWEN4_ENABLE_CUDA_KERNELS
+//     下编译；QWEN4_QSA_KERNEL=0 关闭）：每个 (tile, kv 头) 一个 block，沿 tile 内 query 选中块的
+//     并集做 online-softmax。kernel 不支持的形状 / 并集超限时回退到下面的 cuDNN 路径。
+//   * cuDNN 回退路径按组处理：组内每 tile 个连续 query 取选中块的并集，把并集的 K/V gather 成
 //     紧凑张量 [ntile, Hk, |U|*4, D] 后一次 cuDNN 调用；逐 query 的可见性用 bias 表达。
 //     cuDNN 的开销正比于 query × 并集长度，所以 tile 越小并集越接近单 query 的 budget，
 //     但 kernel 调用与 gather 的次数越多（默认 tile=64，组=2048）。
@@ -30,6 +33,10 @@
 #include <utility>
 
 #include "ops.hpp"
+
+#if defined(QWEN4_ENABLE_CUDA_KERNELS)
+#include "kernels/qsa_sparse.cuh"
+#endif
 
 namespace qwen4::qsa {
 namespace {
@@ -305,6 +312,14 @@ Tensor sparse_attention_prefill(const Tensor& q, const Tensor& kc, const Tensor&
     auto add = [](double& acc, auto a, auto b) {
         acc += std::chrono::duration<double, std::milli>(b - a).count();
     };
+    // 自定义块稀疏 kernel（默认路径）；返回 false = 形状不支持或某 tile 的并集超限，走下面的 cuDNN 路径。
+#if defined(QWEN4_ENABLE_CUDA_KERNELS)
+    if (kernels::qsa_sparse_cuda_available()) {
+        auto kout = torch::empty_like(q);
+        if (kernels::qsa_sparse_prefill_run(q, kc, vc, idx, scale, G, NB, kout)) return kout;
+        if (prof) std::fprintf(stderr, "[qsa-profile] sparse kernel declined, fallback to cuDNN\n");
+    }
+#endif
     auto t_g = tick();
     auto kc_flat = kc.reshape({Hk * cap, D});
     auto vc_flat = vc.reshape({Hk * cap, D});

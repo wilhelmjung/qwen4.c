@@ -84,10 +84,12 @@ torch::Tensor sparse_attention_decode(const torch::Tensor& q, const torch::Tenso
                                       double scale);
 
 // prefill 的稀疏注意力：q [1, Hq, T, D]，kc/vc [1, Hk, capacity, D]，idx [1, T, K]。
-// 按 group 个 query 一组处理；组内每 tile 个连续 query 取选中块的并集，把并集的 K/V
-// gather 成紧凑张量，用 cuDNN attention + 逐 query 的 bias 完成注意力。
+// 优先走自定义块稀疏 flash kernel（kernels/qsa_sparse.cu，QWEN4_QSA_KERNEL=0 关闭）；
+// 形状不支持或某 tile 的选中块并集超限时回退：按 group 个 query 一组处理；组内每 tile 个连续
+// query 取选中块的并集，把并集的 K/V gather 成紧凑张量，用 cuDNN attention + 逐 query 的 bias
+// 完成注意力。
 //   n_blocks: idx 里可能出现的最大块号 + 1（= 容量 / compress）
-// QWEN4_QSA_TILE / QWEN4_QSA_GROUP 可覆盖默认的 64 / 2048。
+// QWEN4_QSA_TILE / QWEN4_QSA_GROUP 可覆盖 cuDNN 回退路径默认的 64 / 2048。
 torch::Tensor sparse_attention_prefill(const torch::Tensor& q, const torch::Tensor& kc,
                                        const torch::Tensor& vc, const torch::Tensor& idx,
                                        double scale, int64_t compress, int64_t n_blocks);
