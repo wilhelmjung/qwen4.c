@@ -229,6 +229,7 @@ private:
         int32_t chunk_slot = -1;       // 本轮做 prefill 块的 slot；< 0 表示不做
         int64_t chunk_begin = 0;       // 块起点（prompt 内 offset）
         int64_t chunk_size = 0;        // 块最多处理的 token 数
+        bool batch_prefill = false;    // 本轮把 prefill 表里的全部请求一次批量 prefill
     };
 
     // 选出本轮做 prefill 块的请求：served_seq 最小者（并列时表中靠前的优先；新接纳的
@@ -254,6 +255,12 @@ private:
             chosen_idx = kept + k;
         }
         if (chosen == nullptr) return;
+        // 批量 prefill：prefill_chunk 足够大（>= 65536）时把表里所有请求一次前向，
+        // 让它们同时产出首 token（否则先入批的请求要等全部 prefill 完，TPOT 被摊薄）。
+        if (cfg_.prefill_chunk >= 65536) {
+            cmd.batch_prefill = true;
+            return;
+        }
         TORCH_CHECK(chosen->prefill_offset < chosen->prompt.size(),
                     "scheduler: prefill 已完成的请求仍在 prefill 表");
         const int64_t remaining =
@@ -312,7 +319,44 @@ private:
                 for (std::size_t i = 0; i < next.size(); ++i) deliver(*active_[i], next[i]);
             }
         }
-        if (cmd.chunk_slot >= 0) run_chunk(cmd);
+        if (cmd.batch_prefill) run_batch_prefill();
+        else if (cmd.chunk_slot >= 0) run_chunk(cmd);
+    }
+
+    // 把 prefill 表里的全部请求一次批量 prefill，各自取 argmax 作为首 token 后移入 decode batch。
+    void run_batch_prefill() {
+        if (prefill_states_.empty()) return;
+        std::vector<std::vector<int64_t>> prompts;
+        prompts.reserve(prefill_states_.size());
+        for (std::size_t i = 0; i < prefill_states_.size(); ++i) {
+            prompts.push_back(leader_ ? prefill_reqs_[i]->prompt : prefill_prompts_[i]);
+        }
+        const SchedClock::time_point t0 = SchedClock::now();
+        const std::vector<std::vector<float>> logits =
+            engine_.forward_prefill_batch(prompts, prefill_states_);
+        chunk_ms_sum_ += elapsed_ms(t0);
+        ++prefill_chunks_;
+        for (const auto& p : prompts) prefill_tokens_ += static_cast<uint64_t>(p.size());
+        TORCH_CHECK(logits.size() == prefill_states_.size(), "scheduler: 批量 prefill 返回数量不符");
+        for (std::size_t i = 0; i < prefill_states_.size(); ++i) {
+            states_.push_back(std::move(prefill_states_[i]));
+            if (!leader_) continue;
+            std::shared_ptr<ActiveReq> req = std::move(prefill_reqs_[i]);
+            req->prefill_offset = req->prompt.size();
+            req->prefilled = true;
+            if (req->t_prefill_start == SchedClock::time_point{}) {
+                req->t_prefill_start = SchedClock::now();
+            }
+            const auto it = std::max_element(logits[i].begin(), logits[i].end());
+            const int64_t first = static_cast<int64_t>(it - logits[i].begin());
+            active_.push_back(req);
+            ttft_ms_sum_ += elapsed_ms(req->t_prefill_start);
+            ++ttft_count_;
+            deliver(*req, first);
+        }
+        prefill_states_.clear();
+        if (leader_) prefill_reqs_.clear();
+        else prefill_prompts_.clear();
     }
 
     // 对一个 prefill slot 做一块 prefill。prompt 处理完时把状态 move 进 decode batch，
@@ -422,6 +466,8 @@ private:
         put(out, &cmd.chunk_slot, sizeof(cmd.chunk_slot));
         put(out, &cmd.chunk_begin, sizeof(cmd.chunk_begin));
         put(out, &cmd.chunk_size, sizeof(cmd.chunk_size));
+        const int32_t bp = cmd.batch_prefill ? 1 : 0;
+        put(out, &bp, sizeof(bp));
         for (const int32_t r : cmd.remove) put(out, &r, sizeof(r));
         for (const int64_t t : cmd.step) put(out, &t, sizeof(t));
         for (const int32_t r : cmd.premove) put(out, &r, sizeof(r));
@@ -463,6 +509,7 @@ private:
         cmd.chunk_slot = i32();
         cmd.chunk_begin = i64();
         cmd.chunk_size = i64();
+        cmd.batch_prefill = i32() != 0;
         TORCH_CHECK(kind == 0 || kind == 1, "scheduler: 未知 command 类型 ", kind);
         TORCH_CHECK(n_remove >= 0 && n_step >= 0 && n_premove >= 0 && cmd.admit >= 0,
                     "scheduler: command 计数为负");

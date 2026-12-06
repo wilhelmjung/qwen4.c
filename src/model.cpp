@@ -71,6 +71,8 @@ int g_tp_world = 1;
 // prefill 时 QSA 全因果注意力的 query 分块阈值/块大小。
 // T <= 阈值走 ops::qsa_attention（与全量重算逐位一致）；T 更大时按 query
 // 分块，把 [B,Hq,T,T] 分数矩阵的显存从 O(T^2) 降到 O(chunk*T)。
+// 批量 prefill 的 T 分块大小（12×64K 整段隐状态放不下，按块推进）。
+constexpr int64_t kPrefillBatchChunk = 4096;
 constexpr int64_t kQsaChunkThreshold = 2048;
 constexpr int64_t kQsaChunkSize = 1024;
 
@@ -232,11 +234,25 @@ Tensor qsa_attention_decode(const Tensor& q, const Tensor& kc, const Tensor& vc,
                                                    Hq != Hk);
     }
     // positions[b] 是序列 b 当前 token 的 KV 下标（已写入），可见范围 key_pos <= position_b。
+    // 逐 KV 头手写注意力：SDPA 的 math 后端在 GQA + mask 时会把 K/V 物化成 [B,Hq,L,D]
+    // （B=12、L=131072 时每层 6.4 GB），这里按 KV 头切片做 matmul，K/V 只按 [B,1,L,D] 读。
+    const int64_t rep = Hq / Hk;
     auto cols = torch::arange(kv_len, torch::TensorOptions().dtype(torch::kLong).device(q.device()))
                     .view({1, 1, 1, kv_len});
     auto allow = cols <= positions.reshape({B, 1, 1, 1});  // [B,1,1,L] bool
-    return torch::scaled_dot_product_attention(q, k, v, allow, 0.0, /*is_causal=*/false, scale,
-                                               Hq != Hk);
+    // K/V 保持 bf16（转 fp32 会把 [B,Hk,L,D] 放大一倍，B=12/L=131072 时每层 3.2 GB）；
+    // 只有分数矩阵转 fp32 做 mask + softmax。
+    auto o = torch::empty({B, Hq, 1, q.size(3)}, q.options());
+    for (int64_t h = 0; h < Hk; ++h) {
+        auto qh = q.narrow(1, h * rep, rep);            // [B, rep, 1, D] bf16
+        auto kh = k.narrow(1, h, 1);                    // [B, 1, L, D] bf16
+        auto vh = v.narrow(1, h, 1);
+        auto sc = torch::matmul(qh, kh.transpose(-1, -2)).to(torch::kFloat32) * scale;
+        sc = sc.masked_fill(allow.logical_not(), -std::numeric_limits<double>::infinity());
+        auto at = torch::softmax(sc, /*dim=*/-1).to(q.scalar_type());
+        o.narrow(1, h * rep, rep).copy_(torch::matmul(at, vh));
+    }
+    return o;
 }
 
 // prefill 全因果注意力（长上下文用）：SDPA bf16 causal，flash kernel 内部 O(T) 显存，
@@ -1618,6 +1634,12 @@ struct Engine::Impl {
             bound = st.batch == bs && st.slot == b;
         }
         if (bound && bs->kv_capacity >= kv_need) return bs;
+        if (std::getenv("QWEN4_PROFILE") != nullptr) {
+            std::fprintf(stderr, "[profile] acquire_batch rebuild n=%lld kv_need=%lld bound=%d cap=%lld\n",
+                         static_cast<long long>(n), static_cast<long long>(kv_need),
+                         static_cast<int>(bound),
+                         static_cast<long long>(bs ? bs->kv_capacity : -1));
+        }
 
         auto nb = std::make_shared<BatchState>();
         nb->size = n;
@@ -2190,6 +2212,88 @@ struct Engine::Impl {
         return final_logits(h.narrow(1, T - 1, 1)).select(1, 0);  // [1, vocab]
     }
 
+    // ---- 批量 prefill：B 个等长 prompt 一次前向，返回每个序列最后位置的 logits [B, vocab] ----
+    // 12 个 64K 请求串行 prefill 要 54 s，先入批的请求要等全部 prefill 完才拿到首 token，
+    // TPOT 被摊薄；批量 prefill 让所有序列同时产出首 token，TPOT 就等于纯 decode 时间。
+    Tensor prefill_batch(const std::vector<std::vector<int64_t>>& prompts,
+                         std::vector<DecodeState>& sts) {
+        torch::NoGradGuard guard;
+        const int64_t B = static_cast<int64_t>(prompts.size());
+        TORCH_CHECK(B > 0 && static_cast<int64_t>(sts.size()) == B, "prefill_batch: size mismatch");
+        const int64_t T = static_cast<int64_t>(prompts[0].size());
+        TORCH_CHECK(T > 0, "prefill_batch: 空输入");
+        for (const auto& p : prompts) {
+            TORCH_CHECK(static_cast<int64_t>(p.size()) == T, "prefill_batch: 需要等长 prompt");
+        }
+        for (auto& st : sts) {
+            if (st.gdn_state.empty()) st = create_state();
+            TORCH_CHECK(st.position == 0, "prefill_batch: 需要空状态");
+        }
+        std::vector<DecodeState*> ptrs;
+        ptrs.reserve(static_cast<size_t>(B));
+        for (auto& st : sts) ptrs.push_back(&st);
+        auto bs = acquire_batch(ptrs, T);
+
+        // 按 T 分块：一次前向处理 [begin, begin+n) 的 B 个序列。整段 12×64K 的隐状态
+        // [12,65536,8192] bf16 就有 12.9 GB，必须分块。
+        const int64_t chunk = std::max<int64_t>(256, kPrefillBatchChunk);
+        const int64_t ctx = ple.ngram_size - 1;
+        int64_t n_last = 0;
+        Tensor h;  // 最后一块的隐状态（只对最后位置算 lm_head）
+        for (int64_t begin = 0; begin < T; begin += chunk) {
+            const int64_t n = std::min(chunk, T - begin);
+            n_last = n;
+            std::vector<int64_t> flat;
+            flat.reserve(static_cast<size_t>(B * n));
+            for (const auto& p : prompts) {
+                flat.insert(flat.end(), p.begin() + static_cast<std::ptrdiff_t>(begin),
+                            p.begin() + static_cast<std::ptrdiff_t>(begin + n));
+            }
+            auto ids = torch::from_blob(flat.data(), {B, n}, torch::TensorOptions().dtype(torch::kLong))
+                           .clone()
+                           .to(device);
+            h = embed_rows(ids.reshape({B * n})).reshape({B, n, cfg.hidden_size});
+            h = h.repeat({1, 1, cfg.hc_count});
+            Tensor ple_emb;
+            if (ple_layer >= 0) {
+                std::vector<Tensor> parts;
+                parts.reserve(static_cast<size_t>(B));
+                for (int64_t b = 0; b < B; ++b) {
+                    const auto& p = prompts[static_cast<size_t>(b)];
+                    std::vector<int64_t> prev(static_cast<size_t>(ctx), ple.eos);
+                    for (int64_t i = 0; i < ctx; ++i) {
+                        const int64_t g = begin - ctx + i;
+                        if (g >= 0) prev[static_cast<size_t>(i)] = p[static_cast<size_t>(g)];
+                    }
+                    int64_t since_eos = 0;
+                    for (int64_t g = 0; g < begin; ++g) {
+                        since_eos = (p[static_cast<size_t>(g)] == ple.eos) ? 0 : since_eos + 1;
+                    }
+                    std::vector<int64_t> seg(p.begin() + static_cast<std::ptrdiff_t>(begin),
+                                             p.begin() + static_cast<std::ptrdiff_t>(begin + n));
+                    parts.push_back(compute_ngram_ids(seg, prev, since_eos));
+                }
+                ple_emb = ple_embed(torch::cat(parts, /*dim=*/0));  // [B, n, ple_embed_dim]
+            }
+            auto positions =
+                (torch::arange(n, torch::TensorOptions().dtype(torch::kLong).device(device)) + begin)
+                    .view({1, n})
+                    .expand({B, n})
+                    .contiguous();
+            h = run_layers(h, positions, ple_emb, state_ref(*bs), /*step=*/false, begin + n,
+                           /*attn_full_capacity=*/false, /*seq_offset=*/begin);
+        }
+        for (int64_t b = 0; b < B; ++b) {
+            DecodeState& st = sts[static_cast<size_t>(b)];
+            st.ids = prompts[static_cast<size_t>(b)];
+            st.since_eos = 0;
+            for (int64_t t : st.ids) st.since_eos = (t == ple.eos) ? 0 : st.since_eos + 1;
+            st.position = T;
+        }
+        // 只对最后位置算 lm_head（全序列 logits 在 64K 时是 [B,64K,V] 不可行）。
+        return final_logits(h.narrow(1, n_last - 1, 1)).select(1, 0);  // [B, vocab]
+    }
+
     // ---- 分块 prefill 的一块：处理 prompt[begin, begin+n)，返回本块隐状态 [1, n, hc*hidden] ----
     // st 必须已处理 prompt[:begin]（首块：begin == 0 且 st.position == 0）。
     //   * 位置 / RoPE 为 begin..begin+n-1；QSA 的 K/V 追加到 cache 的 [begin, begin+n)，
@@ -2266,22 +2370,43 @@ struct Engine::Impl {
             }
             step_same_pos = (pmin == pmax);
         }
+        const bool prof = std::getenv("QWEN4_PROFILE") != nullptr;
+        auto tck = [] { return std::chrono::steady_clock::now(); };
+        auto el = [](std::chrono::steady_clock::time_point a) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a)
+                .count();
+        };
+        auto t0 = tck();
         std::shared_ptr<BatchState> bs = acquire_batch(sts, kv_len);
-
+        const double t_acq = el(t0);
+        t0 = tck();
         Tensor ple_emb;
         if (ple_layer >= 0) ple_emb = ple_embed(ngram_ids_last_batch(sts));
+        const double t_ple = el(t0);
+        t0 = tck();
         auto h = embed_tokens_batch(tokens);
         debug_dump("emb", h);
         auto positions = positions_to_device(pos);
+        const double t_emb = el(t0);
+        t0 = tck();
         h = run_layers(h, positions, ple_emb, state_ref(*bs), /*step=*/true, kv_len,
                        /*attn_full_capacity=*/true);
+        const double t_layers = el(t0);
+        t0 = tck();
+        auto lg = final_logits(h);
+        const double t_head = el(t0);
+        if (prof) {
+            std::fprintf(stderr,
+                         "[profile] step_batch B=%lld acq=%.1f ple=%.1f emb=%.1f layers=%.1f head=%.1f\n",
+                         static_cast<long long>(B), t_acq, t_ple, t_emb, t_layers, t_head);
+        }
+        return lg;
         for (int64_t b = 0; b < B; ++b) {
             DecodeState& st = *sts[static_cast<size_t>(b)];
             const int64_t t = tokens[static_cast<size_t>(b)];
             st.since_eos = (t == ple.eos) ? 0 : st.since_eos + 1;
             st.position += 1;
         }
-        return final_logits(h);  // [B, 1, vocab]
     }
 
     std::vector<int64_t> step_batch_argmax(const std::vector<int64_t>& tokens,
@@ -2295,9 +2420,20 @@ struct Engine::Impl {
             std::vector<int64_t> next;
             if (step_batch_graph(tokens, sts, /*want_logits=*/false, next, nullptr)) return next;
         }
+        const bool prof = std::getenv("QWEN4_PROFILE") != nullptr;
+        auto t0 = std::chrono::steady_clock::now();
         auto logits = step_batch(tokens, sts);  // [B, 1, vocab]
+        const double t_fwd = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t0).count();
+        t0 = std::chrono::steady_clock::now();
         // argmax 在 GPU 上做，只把 B 个 int64 拷回主机（本步唯一一次设备同步）。
         auto next = logits.select(1, 0).argmax(/*dim=*/-1).to(torch::kCPU);
+        const double t_arg = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t0).count();
+        if (prof) {
+            std::fprintf(stderr, "[profile] argmax B=%lld fwd=%.1f argmax=%.1f\n",
+                         static_cast<long long>(tokens.size()), t_fwd, t_arg);
+        }
         return to_int64_vec(next);
     }
 
@@ -2527,6 +2663,20 @@ std::vector<float> Engine::forward_step(int64_t token, DecodeState& state) {
     std::vector<float> out;
     auto last = logits.to(torch::kFloat32).to(torch::kCPU).contiguous();
     out.assign(last.data_ptr<float>(), last.data_ptr<float>() + last.numel());
+    return out;
+}
+
+std::vector<std::vector<float>> Engine::forward_prefill_batch(
+    const std::vector<std::vector<int64_t>>& prompts, std::vector<DecodeState>& states) {
+    impl_->load_weights();
+    auto logits = impl_->prefill_batch(prompts, states);  // [B, vocab]
+    auto cpu = logits.to(torch::kFloat32).to(torch::kCPU).contiguous();
+    const int64_t B = cpu.size(0), V = cpu.size(1);
+    std::vector<std::vector<float>> out(static_cast<size_t>(B));
+    const float* p = cpu.data_ptr<float>();
+    for (int64_t b = 0; b < B; ++b) {
+        out[static_cast<size_t>(b)].assign(p + b * V, p + (b + 1) * V);
+    }
     return out;
 }
 

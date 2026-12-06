@@ -141,6 +141,10 @@ public:
     // 首块前 state 必须是新 create_state()，begin=0）。返回值 == prompt.size() 时整个
     // prompt 已处理完，out_last 被填上最后位置的 logits；否则 out_last 不动（中间块不算
     // lm_head）。中途可以用 forward_step 解码别的序列。
+    // 批量 prefill：B 个等长 prompt 一次前向，返回每个序列最后位置的 logits [B, vocab]。
+    // states 必须是 B 个空状态（create_state() 后未 prefill）。
+    std::vector<std::vector<float>> forward_prefill_batch(
+        const std::vector<std::vector<int64_t>>& prompts, std::vector<DecodeState>& states);
     size_t forward_prefill_chunk(const std::vector<int64_t>& prompt, DecodeState& state,
                                  size_t begin, int64_t max_chunk, std::vector<float>* out_last);
     // 批处理 decode：一次前向把 B 个序列各推进 1 个 token（batch 维 GDN 递推 +
