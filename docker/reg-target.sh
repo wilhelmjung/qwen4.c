@@ -2,9 +2,11 @@
 # 在 A800 宿主机上为候选服务登记 rsi-eval target。以 xlease 用户运行：文件写入经 rsi-eval
 # 容器（/targets 卷，uid 18083），构建哈希经 qwen4-build 容器，都不需要读 /root。
 # 用法：reg_target.sh <port> <instance_id> <prefix_cache true|false> <candidate_commit 40hex> <recipe string>
+#   QWEN4_TARGET_CONTAINER 指定服务容器（默认 qwen4-serve；vLLM 基线用 vllm-base）。
 set -euo pipefail
 PORT=$1; INST=$2; PC=$3; COMMIT=$4; RECIPE=$5
-PID=$(docker inspect -f '{{.State.Pid}}' qwen4-serve)
+CONTAINER=${QWEN4_TARGET_CONTAINER:-qwen4-serve}
+PID=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER")
 TICKS=$(awk '{print $22}' /proc/$PID/stat)
 BOOT=$(cat /proc/sys/kernel/random/boot_id)
 EXP=$(( $(date +%s) + 21600 ))
@@ -21,5 +23,5 @@ JSON=$(cat <<EOT
 EOT
 )
 printf '%s' "$JSON" | docker exec -i rsi-eval sh -c "cat > /targets/$PORT.json && chmod 644 /targets/$PORT.json"
-docker logs qwen4-serve 2>&1 | docker exec -i rsi-eval sh -c "cat > /targets/$PORT.log && chmod 644 /targets/$PORT.log" || true
+docker logs "$CONTAINER" 2>&1 | docker exec -i rsi-eval sh -c "cat > /targets/$PORT.log && chmod 644 /targets/$PORT.log" || true
 echo "target port=$PORT pid=$PID ticks=$TICKS build=${BUILD:0:12}"
