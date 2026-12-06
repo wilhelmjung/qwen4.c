@@ -119,9 +119,16 @@ public:
         TORCH_CHECK(prefill_reqs_.size() == prefill_states_.size(),
                     "scheduler: leader prefill 表与状态表不一致");
         Command cmd;
+        // 有请求在 prefill 时本 tick 不推进 decode：让整批序列的 position 保持对齐，
+        // decode 注意力才能走无 mask 的 flash 路径（带 mask 的 SDPA 会落 math 后端并把
+        // K/V 展开成 [B,Hq,L,D]，B=12/L=64K 时每步多付 ~30 ms/序列）。
+        // 代价是 prefill 期间 decode 暂停，与「阻塞式 prefill」的取舍一致。
+        // 还有排队或正在 prefill 的请求时也不推进 decode：否则先入批的序列会领先几个
+        // token，整批 position 从此错位，decode 注意力只能走带 mask 的 math 后端。
+        const bool hold_decode = !prefill_reqs_.empty() || !queued_.empty();
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i]->done) cmd.remove.push_back(static_cast<int32_t>(i));
-            else cmd.step.push_back(active_[i]->next_token);
+            else if (!hold_decode) cmd.step.push_back(active_[i]->next_token);
         }
         for (std::size_t i = 0; i < prefill_reqs_.size(); ++i) {
             if (prefill_reqs_[i]->done) cmd.premove.push_back(static_cast<int32_t>(i));

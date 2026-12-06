@@ -211,7 +211,7 @@ Tensor conv_state_from(const Tensor& x_pre, int64_t dilation, int64_t K) {
 // 做 mask 注意力；eager 单序列 step() 按 kv_len narrow 且不加 mask。
 Tensor qsa_attention_decode(const Tensor& q, const Tensor& kc, const Tensor& vc,
                             const Tensor& positions, int64_t kv_len, double scale,
-                            bool mask_always) {
+                            bool mask_always, bool allow_same_pos) {
     const int64_t B = q.size(0), Hq = q.size(1);
     const int64_t Hk = kc.size(1);
     TORCH_CHECK(Hq % Hk == 0, "qsa_attention_decode: Hq 必须是 Hk 的整数倍");
@@ -220,6 +220,14 @@ Tensor qsa_attention_decode(const Tensor& q, const Tensor& kc, const Tensor& vc,
     auto v = vc.narrow(2, 0, kv_len);
     if (B == 1 && !mask_always) {
         // 单序列：所有已写入的 key 都可见，无需 mask，走 flash kernel。
+        return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/false, scale,
+                                                   Hq != Hk);
+    }
+    // 批内所有序列 position 相同（连续批处理的常态）时无需 mask：走 flash kernel，
+    // GQA 由 kernel 原生处理。带 mask 的 SDPA 会落到 math 后端并把 K/V 展开成
+    // [B, Hq, L, D]（B=12、L=131072 时每层 6.4 GB），是服务端 decode 慢 5 倍的主因。
+    // allow_same_pos：调用方已确认本步批内 position 全相同（且不在 CUDA Graph 捕获中）。
+    if (allow_same_pos) {
         return torch::scaled_dot_product_attention(q, k, v, {}, 0.0, /*is_causal=*/false, scale,
                                                    Hq != Hk);
     }
@@ -521,6 +529,8 @@ struct Engine::Impl {
     //   QWEN4_QSA_PROFILE=1     稀疏 prefill 注意力的分段计时
     qsa::IndexerConfig icfg;
     bool qsa_force_dense = true;
+    // 本步批内所有序列 position 是否相同（step_batch 每步算一次，避免逐层主机同步）。
+    bool step_same_pos = false;
 
     // ---- CUDA Graph（批处理 decode）----
     // 每步 decode 的 CPU 侧 launch 开销主导耗时（算子数与 B 无关），把一步前向捕获成
@@ -1344,7 +1354,8 @@ struct Engine::Impl {
             } else {
                 const int64_t attn_len = attn_full_capacity ? kc.size(2) : kv_len;
                 o = qsa_attention_decode(q, kc, vc, positions, attn_len, scale,
-                                         /*mask_always=*/attn_full_capacity);
+                                         /*mask_always=*/attn_full_capacity,
+                                         /*allow_same_pos=*/graphs_ == nullptr && step_same_pos);
             }
         } else {
             TORCH_CHECK(seq_offset + T <= kc.size(2), "qsa_forward: KV 容量不足（需在调用前扩容）");
@@ -1367,7 +1378,7 @@ struct Engine::Impl {
             } else if (T == 1) {
                 // 单 token 的块就是 decode：走与 step() 相同的无 mask flash 路径，逐位一致。
                 o = qsa_attention_decode(q, kc, vc, positions, seq_offset + 1, scale,
-                                         /*mask_always=*/false);
+                                         /*mask_always=*/false, /*allow_same_pos=*/false);
             } else {
                 o = qsa_attention_cont(q, kc, vc, seq_offset, scale);
             }
@@ -2247,6 +2258,14 @@ struct Engine::Impl {
             st.ids.push_back(tokens[static_cast<size_t>(b)]);
         }
         // 把这 B 个状态绑到一个 BatchState 的 [B, ...] 张量上（已绑定时零拷贝）。
+        {
+            int64_t pmin = pos[0], pmax = pos[0];
+            for (int64_t b = 1; b < B; ++b) {
+                pmin = std::min(pmin, pos[static_cast<size_t>(b)]);
+                pmax = std::max(pmax, pos[static_cast<size_t>(b)]);
+            }
+            step_same_pos = (pmin == pmax);
+        }
         std::shared_ptr<BatchState> bs = acquire_batch(sts, kv_len);
 
         Tensor ple_emb;
